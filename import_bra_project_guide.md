@@ -1,6 +1,6 @@
-# import_bra_project.py 開発者向けドキュメント v2.2
+# import_bra_project.py 開発者向けドキュメント v2.3
 
-作成日: 2026年3月27日（v2.2: 2026年5月10日改訂）  
+作成日: 2026年3月27日（v2.3: 2026年5月15日改訂）  
 対象: 小野寺さん（実装担当）  
 ステータス: Phase 1 PoC用・BRAシート実際の列構造に対応済み
 
@@ -14,7 +14,7 @@ BRAシートデータ（5枚のCSV）を読み込み、PostgreSQL（SQL層）と
 ```
 入力: BRAシートをエクスポートした5枚のCSVファイル（1プロジェクト1セット）
         ↓
-Projectシートから読み取り範囲（ReviewEndline）を取得
+Projectシートから読み取り範囲（Review End Line）を取得
         ↓
 References / Circuits / FRG シートを範囲内で読み込み
         ↓
@@ -79,19 +79,30 @@ csvdir/
 
 ### Projectシートの想定フォーマット
 
-横持ち（列ごとに各シートのメタを保持）。1行目はヘッダー、2行目以降に各フィールドの値。
+実テンプレート準拠の縦持ちレイアウト。1枚のProjectシートに複数の表（Contributor情報、
+Review End Line表、注記など）が縦に並んでおり、本スクリプトはそのうち
+**`Sheet Name`** と **`Review End Line`** を含むヘッダー行をシート内から走査して特定します。
 
 ```csv
-Field,References,Circuits,Connections,FRG
-ReviewEndline,50,120,80,200
+Contributor,Project ID,List of contributors,Description,BRA version
+Yoshimasa Tawatsuji,YT25ITcAssociativeMemory,Yoshimasa Tawatsuji,"This data for ...",Template-v2-2.bra
+,,,,
+Sheet Name,Review End Line,,,
+References,3,,,
+Circuits,5,,,
+Connections,4,,,
+FRG,5,,,
+,"Note: fill in ""1"" if you do not register any data",,,
 ```
 
-- 1列目（A列）: フィールド名ラベル（ヘッダー文字列は何でも可）
-- 2列目以降: シート名（`References` / `Circuits` / `Connections` / `FRG`、大文字小文字は区別しない）
-- `ReviewEndline` の値: シート上の絶対行番号（1-indexed・ヘッダー行を含む）
-  - 例：`References` の `ReviewEndline=50` → シート上の1〜50行目まで取り込み対象。1行目はヘッダー、2〜50行目（49行）がデータ行
-  - 値が空欄／`ReviewEndline` 行が無い／Projectシート自体が無い場合は警告ログを出して**全行読み込みにフォールバック**
-  - 値が `1` 以下、または整数として解釈できない場合は該当シートのみフォールバック
+- ヘッダー行のキーワード：`Sheet Name` と `Review End Line`（大文字小文字は区別しない）
+- ヘッダー行直下から、シート名列に `References` / `Circuits` / `Connections` / `FRG` のいずれかを含む行を読み取り
+- 対象シート名以外の値（例: 空欄、`Note: ...`）が出てきた時点で表の読み取りを終了
+- `Review End Line` の値はシート上の絶対行番号（1-indexed・ヘッダー行を含む）
+  - 例: `References` の `Review End Line=3` → シート上の1〜3行目を取り込み対象。1行目はヘッダー、2〜3行目（2行）がデータ行
+  - **値が `1` の場合は「データ無し」**（ヘッダーのみ＝0件読み込み）として扱う（テンプレート注記準拠）
+  - 値が空欄／`Sheet Name`表自体が見つからない／Projectシート自体が無い場合は、警告ログを出して**全行読み込みにフォールバック**
+  - 値が整数として解釈できない場合は該当シートのみフォールバック
 
 ---
 
@@ -141,18 +152,20 @@ ReviewEndline,50,120,80,200
 
 ### Projectシート
 
-横持ちレイアウト。本スクリプトが参照するのは `ReviewEndline` 行のみです。
+縦持ちレイアウト。スクリプトは `Sheet Name` × `Review End Line` ヘッダーを起点に
+表を特定し、各シート行から値を取得します。
 
 | セル位置 | 格納先 |
 |----------|--------|
-| ヘッダー行（1行目）の各シート名列 | 列インデックス特定用 |
-| `ReviewEndline` 行 × `References` 列 | `ProjectMeta.references_review_endline` |
-| `ReviewEndline` 行 × `Circuits` 列   | `ProjectMeta.circuits_review_endline` |
-| `ReviewEndline` 行 × `Connections` 列 | `ProjectMeta.connections_review_endline` |
-| `ReviewEndline` 行 × `FRG` 列         | `ProjectMeta.frg_review_endline` |
+| ヘッダー行（`Sheet Name` 列・`Review End Line` 列を含む行） | 表の位置特定用 |
+| `References` 行 × `Review End Line` 列 | `ProjectMeta.references_review_endline` |
+| `Circuits` 行   × `Review End Line` 列 | `ProjectMeta.circuits_review_endline` |
+| `Connections` 行 × `Review End Line` 列 | `ProjectMeta.connections_review_endline` |
+| `FRG` 行         × `Review End Line` 列 | `ProjectMeta.frg_review_endline` |
 
-`ReviewEndline` の値はシート上の絶対行番号（1-indexed・ヘッダー行を含む）。
-スクリプトは内部で `max_data_rows = ReviewEndline - 1` を計算し、その行数だけデータ行を読み込みます。
+`Review End Line` の値はシート上の絶対行番号（1-indexed・ヘッダー行を含む）。
+スクリプトは内部で `max_data_rows = Review End Line - 1` を計算し、その行数だけデータ行を読み込みます。
+値が `1` の場合は「データ無し」を意味し、0件読み込みとして処理します。
 
 ---
 
@@ -206,7 +219,7 @@ python import_bra_project.py \
   --password xxxxxxxx
 ```
 
-各シートの読み取り範囲は `{project_id}_project.csv` の `ReviewEndline` で制御されるため、
+各シートの読み取り範囲は `{project_id}_project.csv` の `Review End Line` で制御されるため、
 コマンドラインで読み取り行数を指定するオプションはありません。
 
 ### 引数一覧
@@ -231,33 +244,40 @@ python import_bra_project.py \
 ### 成功時のログ出力例
 
 ```
-2026-05-10 10:00:00 [INFO] CSVディレクトリを読み込みます: ./csv/HY24CA1MemoryEncoding_*.csv
-2026-05-10 10:00:00 [INFO] Projectシートを読み込みます: ./csv/HY24CA1MemoryEncoding_project.csv
-2026-05-10 10:00:00 [INFO] Projectシート読み込み完了: ReviewEndline = References:50, Circuits:120, Connections:80, FRG:200
-2026-05-10 10:00:00 [INFO] Referencesシート: 8件 (ReviewEndline=50)
-2026-05-10 10:00:00 [INFO] Circuitsシート（ローカル定義）: 3件 (ReviewEndline=120)
-2026-05-10 10:00:00 [INFO] FRGシート: nodes=24, edges=31, bif_circuits=6 (ReviewEndline=200)
-2026-05-10 10:00:00 [INFO] 読み込み完了: project_id=HY24CA1MemoryEncoding, nodes=24, edges=31, ...
-2026-05-10 10:00:00 [INFO] バリデーション通過: 24ノード, 31エッジ, 3LocalCircuit, 8文献
-2026-05-10 10:00:00 [INFO] SQL層に書き込みます: project_id=HY24CA1MemoryEncoding
-2026-05-10 10:00:00 [INFO] bradb_projects INSERT完了: project_key=1
-2026-05-10 10:00:00 [INFO] bradb_local_circuits INSERT完了: 3件
-2026-05-10 10:00:00 [INFO] bradb_literature INSERT完了: 8件
-2026-05-10 10:00:00 [INFO] AGEグラフ層に書き込みます
-2026-05-10 10:00:00 [INFO] BRANode 24件 INSERT完了
-2026-05-10 10:00:00 [INFO] LocalCircuit 3件 MERGE完了
-2026-05-10 10:00:00 [INFO] BIFCircuit 6件 MERGE完了
-2026-05-10 10:00:00 [INFO] エッジ 31件 INSERT完了
-2026-05-10 10:00:00 [INFO] 整合性チェック通過: project_id=HY24CA1MemoryEncoding
-2026-05-10 10:00:00 [INFO] インポート完了: project_id=HY24CA1MemoryEncoding
+2026-05-15 10:00:00 [INFO] CSVディレクトリを読み込みます: ./csv/YT25ITcAssociativeMemory_*.csv
+2026-05-15 10:00:00 [INFO] Projectシートを読み込みます: ./csv/YT25ITcAssociativeMemory_project.csv
+2026-05-15 10:00:00 [INFO] Projectシート読み込み完了: Review End Line = References:3, Circuits:5, Connections:4, FRG:5
+2026-05-15 10:00:00 [INFO] Referencesシート: 2件 (Review End Line=3)
+2026-05-15 10:00:00 [INFO] Circuitsシート（ローカル定義）: 4件 (Review End Line=5)
+2026-05-15 10:00:00 [INFO] FRGシート: nodes=4, edges=7, bif_circuits=3 (Review End Line=5)
+2026-05-15 10:00:00 [INFO] 読み込み完了: project_id=YT25ITcAssociativeMemory, nodes=4, edges=7, ...
+2026-05-15 10:00:00 [INFO] バリデーション通過: 4ノード, 7エッジ, 4LocalCircuit, 2文献
+2026-05-15 10:00:00 [INFO] SQL層に書き込みます: project_id=YT25ITcAssociativeMemory
+2026-05-15 10:00:00 [INFO] bradb_projects INSERT完了: project_key=1
+2026-05-15 10:00:00 [INFO] bradb_local_circuits INSERT完了: 4件
+2026-05-15 10:00:00 [INFO] bradb_literature INSERT完了: 2件
+2026-05-15 10:00:00 [INFO] AGEグラフ層に書き込みます
+2026-05-15 10:00:00 [INFO] BRANode 4件 INSERT完了
+2026-05-15 10:00:00 [INFO] LocalCircuit 4件 MERGE完了
+2026-05-15 10:00:00 [INFO] BIFCircuit 3件 MERGE完了
+2026-05-15 10:00:00 [INFO] エッジ 7件 INSERT完了
+2026-05-15 10:00:00 [INFO] 整合性チェック通過: project_id=YT25ITcAssociativeMemory
+2026-05-15 10:00:00 [INFO] インポート完了: project_id=YT25ITcAssociativeMemory
 ```
 
-Projectシートが見つからない場合や `ReviewEndline` が読み取れない場合は、警告ログとともに
-全行読み込みにフォールバックして処理を継続します。例：
+Projectシートが見つからない場合や `Sheet Name` × `Review End Line` 表が読み取れない場合は、
+警告ログとともに全行読み込みにフォールバックして処理を継続します。例：
 
 ```
-2026-05-10 10:00:00 [WARNING] Projectシートが見つかりません: ./csv/HY24CA1MemoryEncoding_project.csv。全行を読み込みます
-2026-05-10 10:00:00 [INFO] Referencesシート: 8件
+2026-05-15 10:00:00 [WARNING] Projectシートが見つかりません: ./csv/YT25ITcAssociativeMemory_project.csv。全行を読み込みます
+2026-05-15 10:00:00 [INFO] Referencesシート: 8件
+```
+
+`Review End Line=1` を指定したシートは「データ無し」として扱われ、0件読み込みになります：
+
+```
+2026-05-15 10:00:00 [INFO] Review End Line[Circuits]=1（データ無し）として扱います
+2026-05-15 10:00:00 [INFO] Circuitsシート（ローカル定義）: 0件 (Review End Line=1)
 ```
 
 ---
@@ -274,7 +294,7 @@ import_bra_project.py
 │   ├── LocalCircuitData   ← makeshift/collection/reference Circuit
 │   ├── LiteratureData     ← 文献
 │   ├── ProjectBundle      ← 1プロジェクト分のデータ一式
-│   └── ProjectMeta        ← Projectシート由来のシート別 ReviewEndline
+│   └── ProjectMeta        ← Projectシート由来のシート別 Review End Line
 │
 ├── 1. 入力層
 │   ├── load_project_data()      ← CSV/Sheets APIの振り分け
@@ -316,22 +336,22 @@ import_bra_project.py
 
 ⚠️ **以下の確認が取れると、スクリプトの精度がさらに上がります。**
 
-### 確認①：Projectシートの実フォーマット
-
-本ガイドでは Projectシートを横持ち（A列＝フィールド名、B列以降＝シート名）と仮定し、
-シート名は `References` / `Circuits` / `Connections` / `FRG` の4種類で照合しています。
-実際のテンプレートでヘッダー文字列やレイアウトが異なる場合は、サンプルCSVを共有してください
-（`_load_project_meta_csv()` で柔軟に対応できます）。
-
-### 確認②：Subnodes・Projected Circuitsの区切り文字
+### 確認①：Subnodes・Projected Circuitsの区切り文字
 
 AD(30)列・AF(32)列で複数のIDが入る場合の区切り文字を確認してください。
 現在はカンマ（`,`）区切りを仮定しています。
 
-### 確認③：AGEパラメータバインディングの動作確認
+### 確認②：AGEパラメータバインディングの動作確認
 
 `write_to_age()`内のCypherクエリでパラメータバインディング（`%s`）を使っています。
 実際のAGE環境で動作するか確認し、エラーが出た場合はClaudeに結果を共有してください。
+
+### 確認③：AGEライブラリのロード方法
+
+`import_project()` 内で `cur.execute("LOAD 'age'")` を呼んでいますが、これは PostgreSQL の
+superuser でしか実行できません。`bra` ユーザーなどの非 superuser で実行する場合は、
+PostgreSQL 側で `shared_preload_libraries = 'age'` を設定して起動時にロードしておく必要があります。
+（参考: 2026-05-10 にこのエラーが発生し、サーバー設定で解決済み）
 
 ---
 

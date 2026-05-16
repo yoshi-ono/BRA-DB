@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v2.2
+BRA-DB インポートスクリプト v2.3
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -14,17 +14,26 @@ BRAシート構成（5シート）:
     {project_id}_connections.csv ← Connectionsシート（現バージョンでは参照のみ）
     {project_id}_frg.csv         ← FRGシート
 
-Projectシートの想定フォーマット（横持ち・列ごとに各シートのメタを保持）:
-    1行目: ヘッダー（A列: フィールド名ラベル、B列以降: シート名）
-    2行目以降: 各フィールドの値（A列: フィールド名、B列以降: シートごとの値）
+Projectシートの想定フォーマット（実テンプレート準拠・縦持ち）:
+    1枚のProjectシートに複数の表（Contributor情報、ReviewEndLine表、注記など）が縦に並ぶ。
+    本スクリプトは "Sheet Name" と "Review End Line" を含むヘッダー行を走査して探し、
+    その下の行から各シートの読み取り範囲を取得する。
 
     例:
-        Field,References,Circuits,Connections,FRG
-        ReviewEndline,50,120,80,200
+        Contributor,Project ID,List of contributors,Description,BRA version
+        Yoshimasa Tawatsuji,YT25ITcAssociativeMemory,...,Template-v2-2.bra
+        ,,,,
+        Sheet Name,Review End Line,,,
+        References,3,,,
+        Circuits,5,,,
+        Connections,4,,,
+        FRG,5,,,
+        ,"Note: fill in ""1"" if you do not register any data",,,
 
-    ReviewEndline の値はシート上の絶対行番号（1-indexed・ヘッダー行を含む）。
-    例えば References の ReviewEndline=50 は、シート上の1〜50行目までを取り込み対象とし、
-    1行目はヘッダー、2〜50行目（49行）がデータ行であることを意味する。
+    Review End Line の値はシート上の絶対行番号（1-indexed・ヘッダー行を含む）。
+    例えば References の Review End Line=3 は、シート上の1〜3行目までを取り込み対象とし、
+    1行目はヘッダー、2〜3行目（2行）がデータ行であることを意味する。
+    値が 1 の場合は「データ無し」（ヘッダーのみ）を意味する。
 
 使用方法:
     python import_bra_project.py \\
@@ -37,10 +46,14 @@ Projectシートの想定フォーマット（横持ち・列ごとに各シー�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v2.3 (2026-05-15): Projectシートを実テンプレート仕様（縦持ち）に対応
+        - "Sheet Name" / "Review End Line" ヘッダー行をシート内から走査
+        - キー名を ReviewEndline → Review End Line に変更
+        - 値=1 を「データ無し」として明示的にサポート
     v2.2 (2026-05-10): Projectシートによる読み取り範囲の制御に変更
         - --max_rows CLIオプションを廃止
         - {project_id}_project.csv を新たに必須入力として追加（5シート構成へ拡張）
-        - ProjectMeta データクラスを追加し、シートごとの ReviewEndline を保持
+        - ProjectMeta データクラスを追加し、シートごとの Review End Line を保持
         - 各 _load_*_csv() は review_endline 引数を受け取り、シート別に行範囲を制御
     v2.0 (2026-03-27): BRAシートの実際の列構造（付録E）に対応
         - 単一CSVから4シートCSVに変更
@@ -121,11 +134,12 @@ NODE_ROLE_MAP = {
     "A.": "Assembly",
 }
 
-# Projectシート（横持ち）でフィールド名を保持する列インデックス、
-# および対象シート名（ヘッダー行で照合する）
-PROJECT_META_FIELD_COL    = 0
-PROJECT_META_REVIEW_KEY   = "ReviewEndline"
-PROJECT_META_SHEET_NAMES  = ("References", "Circuits", "Connections", "FRG")
+# Projectシートの「Sheet Name × Review End Line」表を特定するための識別子。
+# 実際のテンプレートでは、1枚のProjectシートに複数の表（Contributor情報、ReviewEndLine表、注記など）
+# が縦に並んでいる。そのうちReviewEndLine表を見つけるためにヘッダー行のキーワードで照合する。
+PROJECT_META_SHEET_NAME_HEADER  = "Sheet Name"
+PROJECT_META_REVIEW_LINE_HEADER = "Review End Line"
+PROJECT_META_SHEET_NAMES        = ("References", "Circuits", "Connections", "FRG")
 
 # =============================================================================
 # データクラス定義
@@ -254,9 +268,9 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
         {dirpath}/{project_id}_connections.csv  （現バージョンでは使用しない）
         {dirpath}/{project_id}_frg.csv
 
-    Projectシートに記載された ReviewEndline（シート別の絶対行番号、ヘッダー込み）に従って
+    Projectシートに記載された Review End Line（シート別の絶対行番号、ヘッダー込み）に従って
     各シートの読み取り範囲を制御する。
-    Projectシートが存在しない、または ReviewEndline が読み取れない場合は警告を出して全行を読み込む。
+    Projectシートが存在しない、または Review End Line が読み取れない場合は警告を出して全行を読み込む。
     """
     logger.info(f"CSVディレクトリを読み込みます: {dirpath}/{project_id}_*.csv")
 
@@ -305,22 +319,29 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
 
 def _load_project_meta_csv(filepath: str) -> ProjectMeta:
     """
-    Projectシート（横持ち）を読み込み ProjectMeta を返す。
+    Projectシートを読み込み ProjectMeta を返す。
 
-    想定フォーマット:
-        1行目: ヘッダー行（A列: フィールド名ラベル、B列以降: シート名）
-        2行目以降: 各フィールドの値（A列: フィールド名、B列以降: 値）
+    実テンプレートでは1枚のProjectシートに複数の表（Contributor情報、ReviewEndLine表、
+    注記など）が縦に並んでいる。このため、"Sheet Name" と "Review End Line" を
+    含むヘッダー行を走査して探し、その下の行から「シート名 → 値」のマップを構築する。
 
-    例:
-        Field,References,Circuits,Connections,FRG
-        ReviewEndline,50,120,80,200
+    想定フォーマット（実テンプレート準拠・縦持ち）:
+        Contributor,Project ID,List of contributors,Description,BRA version
+        <値1>,<値2>,...
+        ,,,,
+        Sheet Name,Review End Line,,,
+        References,3,,,
+        Circuits,5,,,
+        Connections,4,,,
+        FRG,5,,,
+        ,"Note: fill in ""1"" if you do not register any data",,,
 
-    シート名はヘッダー行の文字列で照合する（大文字小文字は区別しない）。
-    ReviewEndline 行が見つからない場合や値が読み取れない場合は警告を出して None として扱う。
+    シート名・ヘッダー名の大文字小文字は区別しない。
+    Sheet Name 表が見つからない場合や値が読み取れない場合は警告を出して None として扱う。
+    値が 1 の場合は「データ無し」を意味する仕様としてそのまま 1 を保持する（後段で0件読み込みとなる）。
     """
     logger.info(f"Projectシートを読み込みます: {filepath}")
     meta = ProjectMeta()
-    sheet_to_col = {}  # 例: {"references": 1, "circuits": 2, ...}
 
     try:
         with open(filepath, encoding="utf-8") as f:
@@ -334,58 +355,92 @@ def _load_project_meta_csv(filepath: str) -> ProjectMeta:
         logger.warning(f"Projectシートが空です: {filepath}。全行を読み込みます")
         return meta
 
-    # ヘッダー行からシート名→列インデックスのマップを作る
-    header = rows[0]
-    for col_idx, cell in enumerate(header):
-        cell_normalized = cell.strip().lower() if isinstance(cell, str) else ""
-        for sheet_name in PROJECT_META_SHEET_NAMES:
-            if cell_normalized == sheet_name.lower():
-                sheet_to_col[sheet_name.lower()] = col_idx
+    # ReviewEndLine 表のヘッダー行（"Sheet Name" と "Review End Line" を含む行）を探す。
+    # 見つかった行の列インデックスを記憶し、その下の行から「シート名 → 値」のマップを構築する。
+    header_row_idx: Optional[int] = None
+    sheet_name_col: Optional[int] = None
+    review_value_col: Optional[int] = None
 
-    if not sheet_to_col:
+    for row_idx, row in enumerate(rows):
+        sheet_col_candidate: Optional[int] = None
+        review_col_candidate: Optional[int] = None
+        for col_idx, cell in enumerate(row):
+            if not isinstance(cell, str):
+                continue
+            normalized = cell.strip().lower()
+            if normalized == PROJECT_META_SHEET_NAME_HEADER.lower():
+                sheet_col_candidate = col_idx
+            elif normalized == PROJECT_META_REVIEW_LINE_HEADER.lower():
+                review_col_candidate = col_idx
+        if sheet_col_candidate is not None and review_col_candidate is not None:
+            header_row_idx   = row_idx
+            sheet_name_col   = sheet_col_candidate
+            review_value_col = review_col_candidate
+            break
+
+    if header_row_idx is None:
         logger.warning(
-            f"Projectシートのヘッダーから対象シート名を検出できません（header={header}）。"
+            f"Projectシートに '{PROJECT_META_SHEET_NAME_HEADER}' / "
+            f"'{PROJECT_META_REVIEW_LINE_HEADER}' のヘッダー行が見つかりません。"
             f"全行を読み込みます"
         )
         return meta
 
-    # ReviewEndline 行を探す
-    review_row = None
-    for row in rows[1:]:
+    # ヘッダー行の下から、シート名→値のマップを構築する。
+    # 空行や、シート名列が空・対象シート名以外の場合はスキップ。
+    # ただし、シート名列に値があるが対象シート名ではない別表が始まった場合は打ち切る。
+    sheet_to_raw: dict = {}
+    target_names_lower = {name.lower() for name in PROJECT_META_SHEET_NAMES}
+
+    for row in rows[header_row_idx + 1:]:
         if not row:
             continue
-        field_name = row[PROJECT_META_FIELD_COL].strip() if len(row) > PROJECT_META_FIELD_COL else ""
-        if field_name.lower() == PROJECT_META_REVIEW_KEY.lower():
-            review_row = row
+        sheet_cell = _safe_get(row, sheet_name_col) if sheet_name_col < len(row) else ""
+        if not sheet_cell:
+            # 空行は表の終わりまたは間の空白行として扱い、次行を見続ける。
+            # （実テンプレートでは "Note: ..." 行や空欄行が表の直後に来る場合がある）
+            continue
+        sheet_cell_lower = sheet_cell.lower()
+        if sheet_cell_lower not in target_names_lower:
+            # 別セクションに入った可能性が高いのでここで打ち切る
             break
+        value_cell = _safe_get(row, review_value_col) if review_value_col < len(row) else ""
+        sheet_to_raw[sheet_cell_lower] = value_cell
 
-    if review_row is None:
+    if not sheet_to_raw:
         logger.warning(
-            f"Projectシートに '{PROJECT_META_REVIEW_KEY}' 行が見つかりません。全行を読み込みます"
+            f"Projectシートの '{PROJECT_META_SHEET_NAME_HEADER}' 表に対象シート名の行が"
+            f"見つかりません。全行を読み込みます"
         )
         return meta
 
-    # 各シートの値を取得
+    # 各シートの値を解釈する
     def _parse_int(sheet_label: str) -> Optional[int]:
-        col_idx = sheet_to_col.get(sheet_label.lower())
-        if col_idx is None:
+        raw = sheet_to_raw.get(sheet_label.lower())
+        if raw is None:
             return None
-        if col_idx >= len(review_row):
-            return None
-        raw = review_row[col_idx].strip() if isinstance(review_row[col_idx], str) else ""
+        raw = raw.strip()
         if not raw:
             return None
         try:
             value = int(raw)
         except ValueError:
             logger.warning(
-                f"{PROJECT_META_REVIEW_KEY}[{sheet_label}] を整数変換できません（'{raw}'）。"
+                f"{PROJECT_META_REVIEW_LINE_HEADER}[{sheet_label}] を整数変換できません（'{raw}'）。"
                 f"このシートは全行読み込みにフォールバックします"
             )
             return None
         if value <= 1:
+            # テンプレート注記: "fill in 1 if you do not register any data"
+            # 値が1の場合は「ヘッダーのみ＝データ無し」を意味する。
+            # その場合は0件として扱いたいので max_data_rows=0 となるよう review_endline=1 を返す。
+            if value == 1:
+                logger.info(
+                    f"{PROJECT_META_REVIEW_LINE_HEADER}[{sheet_label}]=1（データ無し）として扱います"
+                )
+                return 1
             logger.warning(
-                f"{PROJECT_META_REVIEW_KEY}[{sheet_label}]={value} はヘッダー込みで2以上である必要があります。"
+                f"{PROJECT_META_REVIEW_LINE_HEADER}[{sheet_label}]={value} は不正な値です。"
                 f"このシートは全行読み込みにフォールバックします"
             )
             return None
@@ -397,7 +452,7 @@ def _load_project_meta_csv(filepath: str) -> ProjectMeta:
     meta.frg_review_endline         = _parse_int("FRG")
 
     logger.info(
-        f"Projectシート読み込み完了: ReviewEndline = "
+        f"Projectシート読み込み完了: {PROJECT_META_REVIEW_LINE_HEADER} = "
         f"References:{meta.references_review_endline}, "
         f"Circuits:{meta.circuits_review_endline}, "
         f"Connections:{meta.connections_review_endline}, "
@@ -435,7 +490,7 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
                 contributor=contributor,
             ))
     if review_endline:
-        logger.info(f"Referencesシート: {len(literatures)}件 (ReviewEndline={review_endline})")
+        logger.info(f"Referencesシート: {len(literatures)}件 (Review End Line={review_endline})")
     else:
         logger.info(f"Referencesシート: {len(literatures)}件")
     return literatures
@@ -491,7 +546,7 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
                 contributor=_safe_get(row, COL_CIR_CONTRIBUTOR) or None,
             ))
     if review_endline:
-        logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件 (ReviewEndline={review_endline})")
+        logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件 (Review End Line={review_endline})")
     else:
         logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件")
     return local_circuits
@@ -581,7 +636,7 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
     if review_endline:
         logger.info(
             f"FRGシート: nodes={len(nodes)}, edges={len(edges)}, "
-            f"bif_circuits={len(bif_circuit_ids_set)} (ReviewEndline={review_endline})"
+            f"bif_circuits={len(bif_circuit_ids_set)} (Review End Line={review_endline})"
         )
     else:
         logger.info(
@@ -882,7 +937,7 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
         ) VALUES (%s, 'manual', %s, %s, %s, 0, %s)
     """, (
         project_key, bundle.project.contributor, source_path, records_inserted,
-        f"Imported via import_bra_project.py v2.2 at {datetime.now().isoformat()}"
+        f"Imported via import_bra_project.py v2.3 at {datetime.now().isoformat()}"
     ))
     logger.info("import_log記録完了")
 
@@ -958,7 +1013,7 @@ def import_project(args, db_config: dict) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="BRA-DB インポートスクリプト v2.2",
+        description="BRA-DB インポートスクリプト v2.3",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用例:
@@ -971,7 +1026,7 @@ def main():
     --host localhost --port 5432 \\
     --dbname bradb --user onodera --password xxxxxxxx
 
-各シートの読み取り範囲は {project_id}_project.csv の ReviewEndline で制御します。
+各シートの読み取り範囲は {project_id}_project.csv の Review End Line で制御します。
         """
     )
     parser.add_argument("--dir",             required=True,  help="CSVファイルが格納されたディレクトリ")
