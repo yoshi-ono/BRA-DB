@@ -1,6 +1,6 @@
-# import_bra_project.py 開発者向けドキュメント v2.0
+# import_bra_project.py 開発者向けドキュメント v2.2
 
-作成日: 2026年3月27日  
+作成日: 2026年3月27日（v2.2: 2026年5月10日改訂）  
 対象: 小野寺さん（実装担当）  
 ステータス: Phase 1 PoC用・BRAシート実際の列構造に対応済み
 
@@ -8,11 +8,15 @@
 
 ## 1. 概要
 
-BRAシートデータ（4枚のCSV）を読み込み、PostgreSQL（SQL層）とApache AGE（グラフ層）に
+BRAシートデータ（5枚のCSV）を読み込み、PostgreSQL（SQL層）とApache AGE（グラフ層）に
 1トランザクションで書き込むインポートスクリプトです。
 
 ```
-入力: BRAシートをエクスポートした4枚のCSVファイル（1プロジェクト1セット）
+入力: BRAシートをエクスポートした5枚のCSVファイル（1プロジェクト1セット）
+        ↓
+Projectシートから読み取り範囲（ReviewEndline）を取得
+        ↓
+References / Circuits / FRG シートを範囲内で読み込み
         ↓
 バリデーション
         ↓
@@ -56,9 +60,11 @@ SELECT * FROM pg_extension WHERE extname = 'age';
 ### ファイル構成
 
 BRAスプレッドシートの各シートを個別にCSV形式でエクスポートしてください。
+**Projectシートを含む5ファイル構成**です。
 
 ```
 csvdir/
+├── HY24CA1MemoryEncoding_project.csv      ← Projectシート（読み取り範囲メタ情報）
 ├── HY24CA1MemoryEncoding_references.csv   ← Referencesシート
 ├── HY24CA1MemoryEncoding_circuits.csv     ← Circuitsシート
 ├── HY24CA1MemoryEncoding_connections.csv  ← Connectionsシート（現版では使用しない）
@@ -70,6 +76,22 @@ csvdir/
 1. 対象シートのタブをクリック
 2. メニュー「ファイル」→「ダウンロード」→「カンマ区切り形式（.csv）」
 3. ファイル名を `{project_id}_{シート名小文字}.csv` に変更して保存
+
+### Projectシートの想定フォーマット
+
+横持ち（列ごとに各シートのメタを保持）。1行目はヘッダー、2行目以降に各フィールドの値。
+
+```csv
+Field,References,Circuits,Connections,FRG
+ReviewEndline,50,120,80,200
+```
+
+- 1列目（A列）: フィールド名ラベル（ヘッダー文字列は何でも可）
+- 2列目以降: シート名（`References` / `Circuits` / `Connections` / `FRG`、大文字小文字は区別しない）
+- `ReviewEndline` の値: シート上の絶対行番号（1-indexed・ヘッダー行を含む）
+  - 例：`References` の `ReviewEndline=50` → シート上の1〜50行目まで取り込み対象。1行目はヘッダー、2〜50行目（49行）がデータ行
+  - 値が空欄／`ReviewEndline` 行が無い／Projectシート自体が無い場合は警告ログを出して**全行読み込みにフォールバック**
+  - 値が `1` 以下、または整数として解釈できない場合は該当シートのみフォールバック
 
 ---
 
@@ -116,6 +138,21 @@ csvdir/
 | Alternative URL | 2 | `url` |
 | Literature Type | 3 | `literature_type` |
 | BibTeX | 4 | `bibtex` |
+
+### Projectシート
+
+横持ちレイアウト。本スクリプトが参照するのは `ReviewEndline` 行のみです。
+
+| セル位置 | 格納先 |
+|----------|--------|
+| ヘッダー行（1行目）の各シート名列 | 列インデックス特定用 |
+| `ReviewEndline` 行 × `References` 列 | `ProjectMeta.references_review_endline` |
+| `ReviewEndline` 行 × `Circuits` 列   | `ProjectMeta.circuits_review_endline` |
+| `ReviewEndline` 行 × `Connections` 列 | `ProjectMeta.connections_review_endline` |
+| `ReviewEndline` 行 × `FRG` 列         | `ProjectMeta.frg_review_endline` |
+
+`ReviewEndline` の値はシート上の絶対行番号（1-indexed・ヘッダー行を含む）。
+スクリプトは内部で `max_data_rows = ReviewEndline - 1` を計算し、その行数だけデータ行を読み込みます。
 
 ---
 
@@ -169,6 +206,9 @@ python import_bra_project.py \
   --password xxxxxxxx
 ```
 
+各シートの読み取り範囲は `{project_id}_project.csv` の `ReviewEndline` で制御されるため、
+コマンドラインで読み取り行数を指定するオプションはありません。
+
 ### 引数一覧
 
 | 引数 | 必須 | 説明 |
@@ -191,23 +231,33 @@ python import_bra_project.py \
 ### 成功時のログ出力例
 
 ```
-2026-03-27 10:00:00 [INFO] CSVディレクトリを読み込みます: ./csv/HY24CA1MemoryEncoding_*.csv
-2026-03-27 10:00:00 [INFO] Referencesシート: 8件
-2026-03-27 10:00:00 [INFO] Circuitsシート（ローカル定義）: 3件
-2026-03-27 10:00:00 [INFO] FRGシート: nodes=24, edges=31, bif_circuits=6
-2026-03-27 10:00:00 [INFO] 読み込み完了: project_id=HY24CA1MemoryEncoding, nodes=24, edges=31, ...
-2026-03-27 10:00:00 [INFO] バリデーション通過: 24ノード, 31エッジ, 3LocalCircuit, 8文献
-2026-03-27 10:00:00 [INFO] SQL層に書き込みます: project_id=HY24CA1MemoryEncoding
-2026-03-27 10:00:00 [INFO] bradb_projects INSERT完了: project_key=1
-2026-03-27 10:00:00 [INFO] bradb_local_circuits INSERT完了: 3件
-2026-03-27 10:00:00 [INFO] bradb_literature INSERT完了: 8件
-2026-03-27 10:00:00 [INFO] AGEグラフ層に書き込みます
-2026-03-27 10:00:00 [INFO] BRANode 24件 INSERT完了
-2026-03-27 10:00:00 [INFO] LocalCircuit 3件 MERGE完了
-2026-03-27 10:00:00 [INFO] BIFCircuit 6件 MERGE完了
-2026-03-27 10:00:00 [INFO] エッジ 31件 INSERT完了
-2026-03-27 10:00:00 [INFO] 整合性チェック通過: project_id=HY24CA1MemoryEncoding
-2026-03-27 10:00:00 [INFO] インポート完了: project_id=HY24CA1MemoryEncoding
+2026-05-10 10:00:00 [INFO] CSVディレクトリを読み込みます: ./csv/HY24CA1MemoryEncoding_*.csv
+2026-05-10 10:00:00 [INFO] Projectシートを読み込みます: ./csv/HY24CA1MemoryEncoding_project.csv
+2026-05-10 10:00:00 [INFO] Projectシート読み込み完了: ReviewEndline = References:50, Circuits:120, Connections:80, FRG:200
+2026-05-10 10:00:00 [INFO] Referencesシート: 8件 (ReviewEndline=50)
+2026-05-10 10:00:00 [INFO] Circuitsシート（ローカル定義）: 3件 (ReviewEndline=120)
+2026-05-10 10:00:00 [INFO] FRGシート: nodes=24, edges=31, bif_circuits=6 (ReviewEndline=200)
+2026-05-10 10:00:00 [INFO] 読み込み完了: project_id=HY24CA1MemoryEncoding, nodes=24, edges=31, ...
+2026-05-10 10:00:00 [INFO] バリデーション通過: 24ノード, 31エッジ, 3LocalCircuit, 8文献
+2026-05-10 10:00:00 [INFO] SQL層に書き込みます: project_id=HY24CA1MemoryEncoding
+2026-05-10 10:00:00 [INFO] bradb_projects INSERT完了: project_key=1
+2026-05-10 10:00:00 [INFO] bradb_local_circuits INSERT完了: 3件
+2026-05-10 10:00:00 [INFO] bradb_literature INSERT完了: 8件
+2026-05-10 10:00:00 [INFO] AGEグラフ層に書き込みます
+2026-05-10 10:00:00 [INFO] BRANode 24件 INSERT完了
+2026-05-10 10:00:00 [INFO] LocalCircuit 3件 MERGE完了
+2026-05-10 10:00:00 [INFO] BIFCircuit 6件 MERGE完了
+2026-05-10 10:00:00 [INFO] エッジ 31件 INSERT完了
+2026-05-10 10:00:00 [INFO] 整合性チェック通過: project_id=HY24CA1MemoryEncoding
+2026-05-10 10:00:00 [INFO] インポート完了: project_id=HY24CA1MemoryEncoding
+```
+
+Projectシートが見つからない場合や `ReviewEndline` が読み取れない場合は、警告ログとともに
+全行読み込みにフォールバックして処理を継続します。例：
+
+```
+2026-05-10 10:00:00 [WARNING] Projectシートが見つかりません: ./csv/HY24CA1MemoryEncoding_project.csv。全行を読み込みます
+2026-05-10 10:00:00 [INFO] Referencesシート: 8件
 ```
 
 ---
@@ -216,21 +266,23 @@ python import_bra_project.py \
 
 ```
 import_bra_project.py
-├── 定数定義（列番号・区切り文字・NODE_ROLE_MAP）
+├── 定数定義（列番号・区切り文字・NODE_ROLE_MAP・PROJECT_META_*）
 ├── データクラス定義
 │   ├── ProjectData        ← プロジェクトメタデータ（CLIから渡す）
 │   ├── BRANode            ← HCD/FRG統合ノード
 │   ├── BRAEdge            ← エッジ
 │   ├── LocalCircuitData   ← makeshift/collection/reference Circuit
 │   ├── LiteratureData     ← 文献
-│   └── ProjectBundle      ← 1プロジェクト分のデータ一式
+│   ├── ProjectBundle      ← 1プロジェクト分のデータ一式
+│   └── ProjectMeta        ← Projectシート由来のシート別 ReviewEndline
 │
 ├── 1. 入力層
 │   ├── load_project_data()      ← CSV/Sheets APIの振り分け
-│   ├── load_from_csv_dir()      ← 4シートCSV読み込み（Phase 1）
-│   ├── _load_references_csv()   ← Referencesシートのパース
-│   ├── _load_circuits_csv()     ← Circuitsシートのパース
-│   ├── _load_frg_csv()          ← FRGシートのパース・エッジ生成
+│   ├── load_from_csv_dir()      ← 5シートCSV読み込み（Phase 1）
+│   ├── _load_project_meta_csv() ← Projectシートのパース（読み取り範囲取得）
+│   ├── _load_references_csv()   ← Referencesシートのパース（review_endline対応）
+│   ├── _load_circuits_csv()     ← Circuitsシートのパース（review_endline対応）
+│   ├── _load_frg_csv()          ← FRGシートのパース・エッジ生成（review_endline対応）
 │   ├── _detect_node_role()      ← Node IDプレフィックスからrole判定
 │   ├── _split_capability_mechanism() ← Capability&Mechanism分割
 │   └── load_from_sheets()       ← Phase 2（スタブのみ）
@@ -264,10 +316,12 @@ import_bra_project.py
 
 ⚠️ **以下の確認が取れると、スクリプトの精度がさらに上がります。**
 
-### 確認①：FRGシートのヘッダー行数
+### 確認①：Projectシートの実フォーマット
 
-現在ヘッダー行は1行と仮定して`next(reader, None)`で1行スキップしています。
-実際のBRAシートでヘッダーが複数行ある場合は修正が必要です。
+本ガイドでは Projectシートを横持ち（A列＝フィールド名、B列以降＝シート名）と仮定し、
+シート名は `References` / `Circuits` / `Connections` / `FRG` の4種類で照合しています。
+実際のテンプレートでヘッダー文字列やレイアウトが異なる場合は、サンプルCSVを共有してください
+（`_load_project_meta_csv()` で柔軟に対応できます）。
 
 ### 確認②：Subnodes・Projected Circuitsの区切り文字
 

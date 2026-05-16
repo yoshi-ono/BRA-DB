@@ -1,17 +1,30 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v2.0
+BRA-DB インポートスクリプト v2.2
 
 概要:
-    BRAシートデータ（4枚のCSV/TSV）を読み込み、
+    BRAシートデータ（5枚のCSV/TSV）を読み込み、
     PostgreSQL（SQL層）とApache AGE（グラフ層）に
     1トランザクションで書き込む。
 
-BRAシート構成（4シート）:
+BRAシート構成（5シート）:
+    {project_id}_project.csv     ← Projectシート（メタ情報・読み取り範囲）
     {project_id}_references.csv  ← Referencesシート
     {project_id}_circuits.csv    ← Circuitsシート
     {project_id}_connections.csv ← Connectionsシート（現バージョンでは参照のみ）
     {project_id}_frg.csv         ← FRGシート
+
+Projectシートの想定フォーマット（横持ち・列ごとに各シートのメタを保持）:
+    1行目: ヘッダー（A列: フィールド名ラベル、B列以降: シート名）
+    2行目以降: 各フィールドの値（A列: フィールド名、B列以降: シートごとの値）
+
+    例:
+        Field,References,Circuits,Connections,FRG
+        ReviewEndline,50,120,80,200
+
+    ReviewEndline の値はシート上の絶対行番号（1-indexed・ヘッダー行を含む）。
+    例えば References の ReviewEndline=50 は、シート上の1〜50行目までを取り込み対象とし、
+    1行目はヘッダー、2〜50行目（49行）がデータ行であることを意味する。
 
 使用方法:
     python import_bra_project.py \\
@@ -24,6 +37,11 @@ BRAシート構成（4シート）:
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v2.2 (2026-05-10): Projectシートによる読み取り範囲の制御に変更
+        - --max_rows CLIオプションを廃止
+        - {project_id}_project.csv を新たに必須入力として追加（5シート構成へ拡張）
+        - ProjectMeta データクラスを追加し、シートごとの ReviewEndline を保持
+        - 各 _load_*_csv() は review_endline 引数を受け取り、シート別に行範囲を制御
     v2.0 (2026-03-27): BRAシートの実際の列構造（付録E）に対応
         - 単一CSVから4シートCSVに変更
         - FRGシートの列番号（AC/AD/AE/AF/BA/BI/BK/BM）に対応
@@ -32,7 +50,7 @@ BRAシート構成（4シート）:
         - Capability&Mechanismの分割パース実装
     v1.0 (2026-03-27): 初版（骨格）
 
-Phase 1: CSV/TSVファイル入力（4シート）
+Phase 1: CSV/TSVファイル入力（5シート）
 Phase 2: Google Sheets API入力（load_from_sheets()に切り替え）
 """
 
@@ -102,6 +120,12 @@ NODE_ROLE_MAP = {
     "U.": "Unit",
     "A.": "Assembly",
 }
+
+# Projectシート（横持ち）でフィールド名を保持する列インデックス、
+# および対象シート名（ヘッダー行で照合する）
+PROJECT_META_FIELD_COL    = 0
+PROJECT_META_REVIEW_KEY   = "ReviewEndline"
+PROJECT_META_SHEET_NAMES  = ("References", "Circuits", "Connections", "FRG")
 
 # =============================================================================
 # データクラス定義
@@ -185,6 +209,22 @@ class ProjectBundle:
     literatures: list = field(default_factory=list)      # LiteratureData[]
 
 
+@dataclass
+class ProjectMeta:
+    """
+    Projectシート由来のメタ情報。
+
+    各 *_review_endline はシート上の絶対行番号（1-indexed・ヘッダー行を含む）。
+    例えば references_review_endline=50 は、Referencesシートの1〜50行目を取り込み対象とし、
+    1行目はヘッダー、2〜50行目（49行）がデータ行であることを意味する。
+    None の場合は「指定なし＝全行を読み込む」を表す。
+    """
+    references_review_endline: Optional[int] = None
+    circuits_review_endline: Optional[int] = None
+    connections_review_endline: Optional[int] = None
+    frg_review_endline: Optional[int] = None
+
+
 # =============================================================================
 # 1. 入力層（Phase 1: CSV / Phase 2: Google Sheets API）
 # =============================================================================
@@ -205,13 +245,18 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
                       cobrac_generated: bool = False,
                       cultivate_source: str = None) -> ProjectBundle:
     """
-    4枚のCSVファイルからProjectBundleを読み込む。
+    5枚のCSVファイルからProjectBundleを読み込む。
 
     期待するファイル構成:
+        {dirpath}/{project_id}_project.csv      ← Projectシート（メタ情報）
         {dirpath}/{project_id}_references.csv
         {dirpath}/{project_id}_circuits.csv
         {dirpath}/{project_id}_connections.csv  （現バージョンでは使用しない）
         {dirpath}/{project_id}_frg.csv
+
+    Projectシートに記載された ReviewEndline（シート別の絶対行番号、ヘッダー込み）に従って
+    各シートの読み取り範囲を制御する。
+    Projectシートが存在しない、または ReviewEndline が読み取れない場合は警告を出して全行を読み込む。
     """
     logger.info(f"CSVディレクトリを読み込みます: {dirpath}/{project_id}_*.csv")
 
@@ -227,13 +272,21 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
         cultivate_source=cultivate_source,
     )
 
-    ref_path = os.path.join(dirpath, f"{project_id}_references.csv")
-    cir_path = os.path.join(dirpath, f"{project_id}_circuits.csv")
-    frg_path = os.path.join(dirpath, f"{project_id}_frg.csv")
+    meta_path = os.path.join(dirpath, f"{project_id}_project.csv")
+    ref_path  = os.path.join(dirpath, f"{project_id}_references.csv")
+    cir_path  = os.path.join(dirpath, f"{project_id}_circuits.csv")
+    frg_path  = os.path.join(dirpath, f"{project_id}_frg.csv")
 
-    literatures    = _load_references_csv(ref_path, contributor) if os.path.exists(ref_path) else []
-    local_circuits = _load_circuits_csv(cir_path, project_id)    if os.path.exists(cir_path) else []
-    nodes, edges, bif_circuit_ids = _load_frg_csv(frg_path, project_id)
+    meta = _load_project_meta_csv(meta_path) if os.path.exists(meta_path) else ProjectMeta()
+    if not os.path.exists(meta_path):
+        logger.warning(f"Projectシートが見つかりません: {meta_path}。全行を読み込みます")
+
+    literatures    = _load_references_csv(ref_path, contributor,
+                                          meta.references_review_endline) if os.path.exists(ref_path) else []
+    local_circuits = _load_circuits_csv(cir_path, project_id,
+                                        meta.circuits_review_endline)    if os.path.exists(cir_path) else []
+    nodes, edges, bif_circuit_ids = _load_frg_csv(frg_path, project_id,
+                                                  meta.frg_review_endline)
 
     if nodes:
         project.root_node_id = nodes[0].node_id
@@ -250,13 +303,126 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     )
 
 
-def _load_references_csv(filepath: str, contributor: str) -> list:
-    """Referencesシートを読み込みLiteratureDataのリストを返す"""
+def _load_project_meta_csv(filepath: str) -> ProjectMeta:
+    """
+    Projectシート（横持ち）を読み込み ProjectMeta を返す。
+
+    想定フォーマット:
+        1行目: ヘッダー行（A列: フィールド名ラベル、B列以降: シート名）
+        2行目以降: 各フィールドの値（A列: フィールド名、B列以降: 値）
+
+    例:
+        Field,References,Circuits,Connections,FRG
+        ReviewEndline,50,120,80,200
+
+    シート名はヘッダー行の文字列で照合する（大文字小文字は区別しない）。
+    ReviewEndline 行が見つからない場合や値が読み取れない場合は警告を出して None として扱う。
+    """
+    logger.info(f"Projectシートを読み込みます: {filepath}")
+    meta = ProjectMeta()
+    sheet_to_col = {}  # 例: {"references": 1, "circuits": 2, ...}
+
+    try:
+        with open(filepath, encoding="utf-8") as f:
+            reader = csv.reader(f)
+            rows = list(reader)
+    except OSError as e:
+        logger.warning(f"Projectシートの読み込みに失敗: {e}。全行を読み込みます")
+        return meta
+
+    if not rows:
+        logger.warning(f"Projectシートが空です: {filepath}。全行を読み込みます")
+        return meta
+
+    # ヘッダー行からシート名→列インデックスのマップを作る
+    header = rows[0]
+    for col_idx, cell in enumerate(header):
+        cell_normalized = cell.strip().lower() if isinstance(cell, str) else ""
+        for sheet_name in PROJECT_META_SHEET_NAMES:
+            if cell_normalized == sheet_name.lower():
+                sheet_to_col[sheet_name.lower()] = col_idx
+
+    if not sheet_to_col:
+        logger.warning(
+            f"Projectシートのヘッダーから対象シート名を検出できません（header={header}）。"
+            f"全行を読み込みます"
+        )
+        return meta
+
+    # ReviewEndline 行を探す
+    review_row = None
+    for row in rows[1:]:
+        if not row:
+            continue
+        field_name = row[PROJECT_META_FIELD_COL].strip() if len(row) > PROJECT_META_FIELD_COL else ""
+        if field_name.lower() == PROJECT_META_REVIEW_KEY.lower():
+            review_row = row
+            break
+
+    if review_row is None:
+        logger.warning(
+            f"Projectシートに '{PROJECT_META_REVIEW_KEY}' 行が見つかりません。全行を読み込みます"
+        )
+        return meta
+
+    # 各シートの値を取得
+    def _parse_int(sheet_label: str) -> Optional[int]:
+        col_idx = sheet_to_col.get(sheet_label.lower())
+        if col_idx is None:
+            return None
+        if col_idx >= len(review_row):
+            return None
+        raw = review_row[col_idx].strip() if isinstance(review_row[col_idx], str) else ""
+        if not raw:
+            return None
+        try:
+            value = int(raw)
+        except ValueError:
+            logger.warning(
+                f"{PROJECT_META_REVIEW_KEY}[{sheet_label}] を整数変換できません（'{raw}'）。"
+                f"このシートは全行読み込みにフォールバックします"
+            )
+            return None
+        if value <= 1:
+            logger.warning(
+                f"{PROJECT_META_REVIEW_KEY}[{sheet_label}]={value} はヘッダー込みで2以上である必要があります。"
+                f"このシートは全行読み込みにフォールバックします"
+            )
+            return None
+        return value
+
+    meta.references_review_endline  = _parse_int("References")
+    meta.circuits_review_endline    = _parse_int("Circuits")
+    meta.connections_review_endline = _parse_int("Connections")
+    meta.frg_review_endline         = _parse_int("FRG")
+
+    logger.info(
+        f"Projectシート読み込み完了: ReviewEndline = "
+        f"References:{meta.references_review_endline}, "
+        f"Circuits:{meta.circuits_review_endline}, "
+        f"Connections:{meta.connections_review_endline}, "
+        f"FRG:{meta.frg_review_endline}"
+    )
+    return meta
+
+
+def _load_references_csv(filepath: str, contributor: str, review_endline: Optional[int] = None) -> list:
+    """
+    Referencesシートを読み込みLiteratureDataのリストを返す。
+
+    review_endline: シート上の絶対行番号（1-indexed・ヘッダー込み）。
+                    指定された場合、シート上の review_endline 行までを取り込み対象とし、
+                    1行目のヘッダーを除いたデータ行（review_endline - 1 行）を読み込む。
+                    None の場合は全行を読み込む。
+    """
+    max_data_rows = (review_endline - 1) if review_endline else None
     literatures = []
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
         next(reader, None)  # ヘッダー行をスキップ
-        for row in reader:
+        for i, row in enumerate(reader):
+            if max_data_rows is not None and i >= max_data_rows:
+                break
             lit_id = _safe_get(row, COL_REF_ID)
             if not lit_id:
                 continue
@@ -268,21 +434,31 @@ def _load_references_csv(filepath: str, contributor: str) -> list:
                 bibtex=_safe_get(row, COL_REF_BIBTEX) or None,
                 contributor=contributor,
             ))
-    logger.info(f"Referencesシート: {len(literatures)}件")
+    if review_endline:
+        logger.info(f"Referencesシート: {len(literatures)}件 (ReviewEndline={review_endline})")
+    else:
+        logger.info(f"Referencesシート: {len(literatures)}件")
     return literatures
 
 
-def _load_circuits_csv(filepath: str, project_id: str) -> list:
+def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[int] = None) -> list:
     """
     Circuitsシートを読み込みLocalCircuitDataのリストを返す。
     DHBA/MBA/UBERON由来はWholeBIF-RDB参照のため除外し、
     makeshift/collection/referenceのみLocalCircuitとして登録する。
+
+    review_endline: シート上の絶対行番号（1-indexed・ヘッダー込み）。
+                    指定された場合、シート上の review_endline 行までを取り込み対象とする。
+                    None の場合は全行を読み込む。
     """
+    max_data_rows = (review_endline - 1) if review_endline else None
     local_circuits = []
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
         next(reader, None)
-        for row in reader:
+        for i, row in enumerate(reader):
+            if max_data_rows is not None and i >= max_data_rows:
+                break
             circuit_id = _safe_get(row, COL_CIR_CIRCUIT_ID)
             if not circuit_id:
                 continue
@@ -297,7 +473,11 @@ def _load_circuits_csv(filepath: str, project_id: str) -> list:
             sub_circuit_ids = [s.strip() for s in sub_str.split(",") if s.strip()] or None
 
             graph_order_str = _safe_get(row, COL_CIR_GRAPH_ORDER, "")
-            graph_order = float(graph_order_str) if graph_order_str.strip() else None
+            try:
+                graph_order = float(graph_order_str) if graph_order_str.strip() else None
+            except ValueError:
+                logger.warning(f"graph_orderを数値変換できません（'{graph_order_str}'）: {circuit_id}。Noneとして扱います")
+                graph_order = None
 
             local_circuits.append(LocalCircuitData(
                 circuit_id=circuit_id,
@@ -310,11 +490,14 @@ def _load_circuits_csv(filepath: str, project_id: str) -> list:
                 sub_circuit_ids=sub_circuit_ids,
                 contributor=_safe_get(row, COL_CIR_CONTRIBUTOR) or None,
             ))
-    logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件")
+    if review_endline:
+        logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件 (ReviewEndline={review_endline})")
+    else:
+        logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件")
     return local_circuits
 
 
-def _load_frg_csv(filepath: str, project_id: str) -> tuple:
+def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] = None) -> tuple:
     """
     FRGシートを読み込み（nodes, edges, bif_circuit_ids）を返す。
 
@@ -327,7 +510,12 @@ def _load_frg_csv(filepath: str, project_id: str) -> tuple:
       BI(61): Requirements     → requirements
       BK(63): Output Semantics → output_semantics
       BM(65): Comments         → comments
+
+    review_endline: シート上の絶対行番号（1-indexed・ヘッダー込み）。
+                    指定された場合、シート上の review_endline 行までを取り込み対象とする。
+                    None の場合は全行を読み込む。
     """
+    max_data_rows = (review_endline - 1) if review_endline else None
     nodes = []
     edges = []
     bif_circuit_ids_set = set()
@@ -335,7 +523,9 @@ def _load_frg_csv(filepath: str, project_id: str) -> tuple:
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
         next(reader, None)
-        for row in reader:
+        for i, row in enumerate(reader):
+            if max_data_rows is not None and i >= max_data_rows:
+                break
             node_id = _safe_get(row, COL_FRG_NODE_ID)
             if not node_id:
                 continue
@@ -388,10 +578,16 @@ def _load_frg_csv(filepath: str, project_id: str) -> tuple:
                     to_node_id=target_id,
                 ))
 
-    logger.info(
-        f"FRGシート: nodes={len(nodes)}, edges={len(edges)}, "
-        f"bif_circuits={len(bif_circuit_ids_set)}"
-    )
+    if review_endline:
+        logger.info(
+            f"FRGシート: nodes={len(nodes)}, edges={len(edges)}, "
+            f"bif_circuits={len(bif_circuit_ids_set)} (ReviewEndline={review_endline})"
+        )
+    else:
+        logger.info(
+            f"FRGシート: nodes={len(nodes)}, edges={len(edges)}, "
+            f"bif_circuits={len(bif_circuit_ids_set)}"
+        )
     return nodes, edges, list(bif_circuit_ids_set)
 
 
@@ -686,7 +882,7 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
         ) VALUES (%s, 'manual', %s, %s, %s, 0, %s)
     """, (
         project_key, bundle.project.contributor, source_path, records_inserted,
-        f"Imported via import_bra_project.py v2.0 at {datetime.now().isoformat()}"
+        f"Imported via import_bra_project.py v2.2 at {datetime.now().isoformat()}"
     ))
     logger.info("import_log記録完了")
 
@@ -762,7 +958,7 @@ def import_project(args, db_config: dict) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="BRA-DB インポートスクリプト v2.0",
+        description="BRA-DB インポートスクリプト v2.2",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用例:
@@ -774,6 +970,8 @@ def main():
     --contributor "Hiroshi Yamakawa" \\
     --host localhost --port 5432 \\
     --dbname bradb --user onodera --password xxxxxxxx
+
+各シートの読み取り範囲は {project_id}_project.csv の ReviewEndline で制御します。
         """
     )
     parser.add_argument("--dir",             required=True,  help="CSVファイルが格納されたディレクトリ")
