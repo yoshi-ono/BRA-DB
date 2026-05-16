@@ -1,8 +1,19 @@
 -- =============================================================================
--- BRA-DB DDL v3.0
+-- BRA-DB DDL v4.0
 -- 作成日: 2026年3月27日
 -- 対象: Phase 1 PoC
 -- 技術スタック: PostgreSQL + Apache AGE
+--
+-- v3.0からの主要変更：
+--   - HCDComponentとFRGNodeは同一ノードの異なる視点であるという認識に基づき統合
+--   - bradb_hcd_componentsテーブルを廃止
+--   - AGE層のノードをBRANodeに一本化
+--   - HCD_TO_FRGエッジを廃止（同一ノードのため不要）
+--   - DEPENDS_ONエッジを廃止（SUBNODE・PROJECTS_TOで十分に表現可能）
+--   - MAPS_TO_BIFのconfidenceプロパティを廃止
+--     （インポートデータはBIFと整合済みという前提を設計上の公理とする）
+--     （CircuitIDとの対応はBIFCircuitノードのcircuit_idプロパティで保持）
+--   - bradb_frg_node_historyをbradb_bra_node_historyに改名・統合
 -- =============================================================================
 
 -- -----------------------------------------------------------------------------
@@ -21,24 +32,24 @@ SELECT create_graph('bradb_graph');
 -- makeshift・collection等のローカル定義CircuitのみをAGEグラフ層と連携して管理する。
 
 CREATE TABLE bradb_local_circuits (
-    local_circuit_key SERIAL PRIMARY KEY,
-    circuit_id        VARCHAR(100) NOT NULL UNIQUE,
-    source_of_id      VARCHAR(20)  NOT NULL
-                          CHECK (source_of_id IN ('makeshift', 'collection', 'reference')),
-    names             TEXT,
-    graph_order       NUMERIC,
-    is_uniform        BOOLEAN      NOT NULL DEFAULT FALSE,
-    transmitter       VARCHAR(50),
-    modulation_type   VARCHAR(20)
-                          CHECK (modulation_type IN ('Excitatory','Inhibitory','Modulatory')),
-    sub_circuit_ids   JSONB,        -- 格納フォーマット: ["circuit_id_1", "circuit_id_2"]
-    size              TEXT,
+    local_circuit_key  SERIAL PRIMARY KEY,
+    circuit_id         VARCHAR(100) NOT NULL UNIQUE,
+    source_of_id       VARCHAR(20)  NOT NULL
+                           CHECK (source_of_id IN ('makeshift', 'collection', 'reference')),
+    names              TEXT,
+    graph_order        NUMERIC,
+    is_uniform         BOOLEAN      NOT NULL DEFAULT FALSE,
+    transmitter        VARCHAR(50),
+    modulation_type    VARCHAR(20)
+                           CHECK (modulation_type IN ('Excitatory','Inhibitory','Modulatory')),
+    sub_circuit_ids    JSONB,        -- 格納フォーマット: ["circuit_id_1", "circuit_id_2"]
+    size               TEXT,
     output_semantics_0 TEXT,
     physiological_data TEXT,
-    comments          TEXT,
-    contributor       VARCHAR(200) NOT NULL,
-    created_at        TIMESTAMP    NOT NULL DEFAULT NOW(),
-    updated_at        TIMESTAMP    NOT NULL DEFAULT NOW()
+    comments           TEXT,
+    contributor        VARCHAR(200) NOT NULL,
+    created_at         TIMESTAMP    NOT NULL DEFAULT NOW(),
+    updated_at         TIMESTAMP    NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX idx_lc_source       ON bradb_local_circuits(source_of_id);
@@ -81,37 +92,7 @@ CREATE INDEX idx_proj_cobrac      ON bradb_projects(cobrac_generated);
 CREATE INDEX idx_proj_status      ON bradb_projects(import_status);
 
 -- -----------------------------------------------------------------------------
--- 3. bradb_hcd_components（HCDコンポーネント管理）
--- -----------------------------------------------------------------------------
--- 設計意図: HCDとFRGは常に両方存在する。
--- HCDComponentはAGEグラフ層のHCDComponentノードと連動し、
--- FRGとの対応はAGEのHCD_TO_FRGエッジで表現する。
-
-CREATE TABLE bradb_hcd_components (
-    component_key    SERIAL PRIMARY KEY,
-    component_id     VARCHAR(200) NOT NULL,
-    project_key      INTEGER      NOT NULL REFERENCES bradb_projects(project_key),
-    component_name   VARCHAR(200) NOT NULL,
-    component_type   VARCHAR(50)  NOT NULL
-                         CHECK (component_type IN
-                               ('ROI','Input','Output','SubComponent','Interface')),
-    description      TEXT,
-    interface_spec   TEXT,
-    implementation   TEXT,
-    roi_circuit_id   VARCHAR(100),
-    current_version  INTEGER      NOT NULL DEFAULT 1,
-    contributor      VARCHAR(200) NOT NULL,
-    created_at       TIMESTAMP    NOT NULL DEFAULT NOW(),
-    updated_at       TIMESTAMP    NOT NULL DEFAULT NOW(),
-    UNIQUE (component_id, project_key)
-);
-
-CREATE INDEX idx_hcd_project ON bradb_hcd_components(project_key);
-CREATE INDEX idx_hcd_circuit ON bradb_hcd_components(roi_circuit_id);
-CREATE INDEX idx_hcd_type    ON bradb_hcd_components(component_type);
-
--- -----------------------------------------------------------------------------
--- 4. bradb_literature（文献マスタ）
+-- 3. bradb_literature（文献マスタ）
 -- -----------------------------------------------------------------------------
 -- 設計意図: 論文をDOI単位で正規化。同一論文が複数プロジェクトから
 -- 引用されても文献マスタへのレコードは1件に収まる。
@@ -138,7 +119,7 @@ CREATE INDEX idx_lit_year ON bradb_literature(year);
 CREATE INDEX idx_lit_hash ON bradb_literature(title_hash) WHERE title_hash IS NOT NULL;
 
 -- -----------------------------------------------------------------------------
--- 5. bradb_project_literature（プロジェクト×文献の中間テーブル）
+-- 4. bradb_project_literature（プロジェクト×文献の中間テーブル）
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE bradb_project_literature (
@@ -155,49 +136,49 @@ CREATE INDEX idx_pl_project    ON bradb_project_literature(project_key);
 CREATE INDEX idx_pl_literature ON bradb_project_literature(literature_key);
 
 -- -----------------------------------------------------------------------------
--- 6. bradb_frg_node_history（FRGノードバージョン履歴）
+-- 5. bradb_bra_node_history（BRAノードバージョン履歴）
 -- -----------------------------------------------------------------------------
--- 設計意図: Human-on-the-LoopによるAI再調整・手動編集のたびに
--- 旧バージョンを保存し、変更の追跡・ロールバックを可能にする。
--- FRGNodeの現在状態はAGEグラフ層のみで管理する。
+-- 設計意図: HCDとFRGは同一ノードの異なる視点であるため、
+-- ノード履歴管理をbradb_frg_node_historyから本テーブルに統合する。
+-- BRANodeの現在状態はAGEグラフ層のみで管理する。
 
-CREATE TABLE bradb_frg_node_history (
-    history_key  SERIAL PRIMARY KEY,
-    node_id      VARCHAR(200) NOT NULL,  -- AGEグラフ層のFRGNode.node_idと一致
-    project_key  INTEGER      NOT NULL REFERENCES bradb_projects(project_key),
-    version      INTEGER      NOT NULL,
-    node_role    VARCHAR(20)  NOT NULL
-                     CHECK (node_role IN ('Requirement','Capability','Action','Unit')),
-    capability   TEXT,
-    requirements TEXT,
+CREATE TABLE bradb_bra_node_history (
+    history_key      SERIAL PRIMARY KEY,
+    node_id          VARCHAR(200) NOT NULL,  -- AGEグラフ層のBRANode.node_idと一致
+    project_key      INTEGER      NOT NULL REFERENCES bradb_projects(project_key),
+    version          INTEGER      NOT NULL,
+    node_role        VARCHAR(20)  NOT NULL
+                         CHECK (node_role IN ('Requirement','Capability','Action','Unit')),
+    capability       TEXT,
+    requirements     TEXT,
     output_semantics TEXT,
-    interface    TEXT,
-    implementation TEXT,
-    region_category VARCHAR(20)
-                     CHECK (region_category IN
-                           ('inROI','outROI','input','output','input/output')),
-    change_type  VARCHAR(20)  NOT NULL
-                     CHECK (change_type IN
-                           ('create','update','ai_revision','merge','import')),
-    changed_by   VARCHAR(200) NOT NULL,
-    change_note  TEXT,
-    created_at   TIMESTAMP    NOT NULL DEFAULT NOW()
+    interface        TEXT,
+    implementation   TEXT,
+    region_category  VARCHAR(20)
+                         CHECK (region_category IN
+                               ('inROI','outROI','input','output','input/output')),
+    change_type      VARCHAR(20)  NOT NULL
+                         CHECK (change_type IN
+                               ('create','update','ai_revision','merge','import')),
+    changed_by       VARCHAR(200) NOT NULL,
+    change_note      TEXT,
+    created_at       TIMESTAMP    NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX idx_fnh_node    ON bradb_frg_node_history(node_id);
-CREATE INDEX idx_fnh_project ON bradb_frg_node_history(project_key);
-CREATE INDEX idx_fnh_version ON bradb_frg_node_history(node_id, version);
+CREATE INDEX idx_bnh_node    ON bradb_bra_node_history(node_id);
+CREATE INDEX idx_bnh_project ON bradb_bra_node_history(project_key);
+CREATE INDEX idx_bnh_version ON bradb_bra_node_history(node_id, version);
 
 -- -----------------------------------------------------------------------------
--- 7. bradb_review_comments（Human-on-the-Loopコメント管理）
+-- 6. bradb_review_comments（Human-on-the-Loopコメント管理）
 -- -----------------------------------------------------------------------------
--- 設計意図: comment_targetsを廃止し、project_keyとnode_idを直接保持する
--- シンプルな設計。コメント対象はプロジェクト単位またはノード単位。
+-- 設計意図: project_keyとnode_idを直接保持するシンプルな設計。
+-- コメント対象はプロジェクト単位またはノード単位。
 
 CREATE TABLE bradb_review_comments (
     comment_key  SERIAL PRIMARY KEY,
     project_key  INTEGER REFERENCES bradb_projects(project_key),
-    node_id      VARCHAR(200),  -- AGEグラフ層のFRGNode.node_id（任意）
+    node_id      VARCHAR(200),  -- AGEグラフ層のBRANode.node_id
     comment_text TEXT         NOT NULL,
     commented_by VARCHAR(200) NOT NULL,
     ai_response  TEXT,
@@ -212,7 +193,7 @@ CREATE INDEX idx_rc_node    ON bradb_review_comments(node_id);
 CREATE INDEX idx_rc_status  ON bradb_review_comments(status);
 
 -- -----------------------------------------------------------------------------
--- 8. bradb_import_log（インポート履歴・トレーサビリティ）
+-- 7. bradb_import_log（インポート履歴・トレーサビリティ）
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE bradb_import_log (
@@ -220,7 +201,7 @@ CREATE TABLE bradb_import_log (
     project_key      INTEGER NOT NULL REFERENCES bradb_projects(project_key),
     import_type      VARCHAR(20) NOT NULL
                          CHECK (import_type IN ('manual','cobrac','cultivate','batch')),
-    agent            VARCHAR(200) NOT NULL,  -- 人間またはエージェント名
+    agent            VARCHAR(200) NOT NULL,
     source_path      VARCHAR(500),
     records_inserted INTEGER,
     records_skipped  INTEGER,
@@ -242,67 +223,55 @@ CREATE INDEX idx_il_type    ON bradb_import_log(import_type);
 -- ノード定義
 -- -----------------------------------------------------------------------------
 
--- FRGNode
+-- BRANode（統合ノード）
+-- 設計意図: HCDComponentとFRGNodeは同一ノードの異なる視点である。
+-- HCDという視点では「コンポーネント」として、FRGという視点では「機能実現の単位」として
+-- 見えるが、実体は同一のノード群である。node_classによる区別は不要。
+--
 -- 標準プロパティ:
---   node_id         : VARCHAR  -- BRAデータ上のノードID（UNIQUE per project）
---   project_id      : VARCHAR  -- 所属プロジェクトのproject_id
---   node_role       : VARCHAR  -- Requirement / Capability / Action / Unit
---   capability      : TEXT
---   requirements    : TEXT
---   output_semantics: TEXT
---   interface       : TEXT
---   implementation  : TEXT
---   region_category : VARCHAR  -- inROI / outROI / input / output / input/output
---   current_version : INTEGER
---   contributor     : VARCHAR
---   created_at      : TIMESTAMP
---   updated_at      : TIMESTAMP
-
--- HCDComponent
--- 標準プロパティ:
---   component_id    : VARCHAR  -- BRAデータ上のComponent ID
---   project_id      : VARCHAR  -- 所属プロジェクトのproject_id
---   component_name  : VARCHAR
---   component_type  : VARCHAR  -- ROI / Input / Output / SubComponent / Interface
---   description     : TEXT
---   interface_spec  : TEXT
---   implementation  : TEXT
---   roi_circuit_id  : VARCHAR
---   current_version : INTEGER
---   contributor     : VARCHAR
+--   node_id          : VARCHAR  -- BRAデータ上のノードID（project内でUNIQUE）
+--   project_id       : VARCHAR  -- 所属プロジェクトのproject_id
+--   node_role        : VARCHAR  -- Requirement / Capability / Action / Unit
+--   capability       : TEXT
+--   requirements     : TEXT
+--   output_semantics : TEXT
+--   interface        : TEXT
+--   implementation   : TEXT
+--   region_category  : VARCHAR  -- inROI / outROI / input / output / input/output
+--   current_version  : INTEGER
+--   contributor      : VARCHAR
+--   created_at       : TIMESTAMP
+--   updated_at       : TIMESTAMP
 
 -- LocalCircuit
 -- 標準プロパティ:
---   circuit_id      : VARCHAR  -- bradb_local_circuits.circuit_idと一致
---   source_of_id    : VARCHAR  -- makeshift / collection / reference
---   is_uniform      : BOOLEAN
---   transmitter     : VARCHAR
+--   circuit_id       : VARCHAR  -- bradb_local_circuits.circuit_idと一致
+--   source_of_id     : VARCHAR  -- makeshift / collection / reference
+--   is_uniform       : BOOLEAN
+--   transmitter      : VARCHAR
 
 -- BIFCircuit（参照のみ・WholeBIF-RDB由来）
 -- 標準プロパティ:
---   circuit_id      : VARCHAR  -- WholeBIF-RDBのCircuit ID
---   label           : VARCHAR  -- 人間可読ラベル（参照用）
+--   circuit_id       : VARCHAR  -- WholeBIF-RDBのCircuit ID
+--   label            : VARCHAR  -- 人間可読ラベル（参照用）
 
 -- -----------------------------------------------------------------------------
 -- エッジ定義
 -- -----------------------------------------------------------------------------
 
--- SUBNODE         : FRGNode → FRGNode（親子関係）
+-- SUBNODE         : BRANode → BRANode（親子関係）
 --   properties: order INTEGER（兄弟間の順序）
 
--- PROJECTS_TO     : FRGNode → FRGNode / BIFCircuit（投射関係）
+-- PROJECTS_TO     : BRANode → BRANode / BIFCircuit（投射関係）
 --   properties: projection_type VARCHAR
 
--- MAPS_TO_BIF     : FRGNode / LocalCircuit → BIFCircuit（BIF対応）
---   properties: confidence VARCHAR  -- High / Medium / Low
+-- MAPS_TO_BIF     : BRANode / LocalCircuit → BIFCircuit（BIF対応）
+--   properties: なし
+--   ※ インポートデータはBIFと整合済みという前提を設計上の公理とする
+--   ※ CircuitIDとの対応はBIFCircuitノードのcircuit_idプロパティで保持
 
--- HCD_TO_FRG      : HCDComponent → FRGNode（HCDとFRGの対応）
---   properties: mapping_note TEXT
 
--- HCD_DEPENDS_ON  : HCDComponent → HCDComponent（HCD間の依存関係）
---   properties: dependency_type VARCHAR
-
--- MERGE_CANDIDATE : FRGNode ↔ FRGNode（マージ候補・Phase 2で本格利用）
+-- MERGE_CANDIDATE : BRANode ↔ BRANode（マージ候補・Phase 2で本格利用）
 --   properties: similarity_score FLOAT
 
 -- =============================================================================
@@ -314,32 +283,31 @@ CREATE INDEX idx_il_type    ON bradb_import_log(import_type);
 -- FROM bradb_projects
 -- ORDER BY created_at DESC;
 
--- Q2. FRG全サブノード取得（Cypher）
+-- Q2. BRANodeの全サブノード取得（Cypher）
 -- SELECT * FROM cypher('bradb_graph', $$
---   MATCH (root:FRGNode {node_id: 'C.PatternSeparation'})
---         -[:SUBNODE*1..]->(child:FRGNode)
+--   MATCH (root:BRANode {node_id: 'C.PatternSeparation'})
+--         -[:SUBNODE*1..]->(child:BRANode)
 --   RETURN root.node_id, child.node_id, child.node_role
 -- $$) AS (root_id agtype, child_id agtype, role agtype);
 
--- Q3. HCDからFRGへの対応（Cypher）
+-- Q3. BIF対応の確認（Cypher）
 -- SELECT * FROM cypher('bradb_graph', $$
---   MATCH (hcd:HCDComponent {project_id: 'HY24CA1MemoryEncoding'})
---         -[:HCD_TO_FRG]->(frg:FRGNode)
---   RETURN hcd.component_name, frg.node_id, frg.node_role
--- $$) AS (component agtype, node_id agtype, role agtype);
-
--- Q4. BIF対応の確認（Cypher）
--- SELECT * FROM cypher('bradb_graph', $$
---   MATCH (frg:FRGNode)-[:MAPS_TO_BIF]->(bif:BIFCircuit)
---   RETURN frg.node_id, bif.circuit_id, bif.label
+--   MATCH (n:BRANode)-[:MAPS_TO_BIF]->(bif:BIFCircuit)
+--   RETURN n.node_id, bif.circuit_id, bif.label
 -- $$) AS (node_id agtype, circuit_id agtype, label agtype);
 
--- Q5. AGE・SQL整合性チェック
--- （projectsにレコードがあるがAGEにFRGNodeがないプロジェクトを検出）
+-- Q4. ノード間の依存関係（Cypher）
+-- SELECT * FROM cypher('bradb_graph', $$
+--   MATCH (a:BRANode {project_id: 'HY24CA1MemoryEncoding'})
+--         -[:DEPENDS_ON]->(b:BRANode)
+--   RETURN a.node_id, b.node_id
+-- $$) AS (from_node agtype, to_node agtype);
+
+-- Q5. AGE・SQL整合性チェック（projectsにレコードがあるがAGEにBRANodeがないプロジェクトを検出）
 -- SELECT p.project_id
 -- FROM bradb_projects p
 -- WHERE NOT EXISTS (
 --   SELECT 1 FROM cypher('bradb_graph', $$
---     MATCH (n:FRGNode {project_id: $pid}) RETURN n
+--     MATCH (n:BRANode {project_id: $pid}) RETURN n
 --   $$, jsonb_build_object('pid', p.project_id)) AS (n agtype)
 -- );
