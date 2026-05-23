@@ -3,7 +3,7 @@ WholeBIF-RDB → xlsx エクスポート
 PostgreSQL の references_tbl / connections を、テンプレート xlsx の wbReferences /
 wbConnections と同じ列構成に整形して出力する。
 
-その他のシート（License, wbCircuits, Ontologies, Taxa, Source of ID, Journals,
+その他のシート（License, Ontologies, Taxa, Source of ID, Journals,
 Lit.Types, Methods, Transmitter, Modulation Type, wbReferences (バックアップ)）は、
 テンプレートから値ベースでコピーする。
 
@@ -113,6 +113,39 @@ WB_CONNECTIONS_HEADERS = [
     "Reviewed date",                      # AP: ─ DB未登録
 ]
 
+# wbCircuits: 29列（A〜AC）。
+WB_CIRCUITS_HEADERS = [
+    "Circuit ID",             # A
+    "Source of ID",           # B
+    "Names",                  # C
+    "DHBA: graph_order",      # D
+    "DHBA: name",             # E
+    "DHBA: Lv.2",             # F
+    "DHBA: Lv.3",             # G
+    "DHBA: Lv.4",             # H
+    "DHBA: Lv.5",             # I
+    "DHBA: Lv.6",             # J
+    "DHBA: Lv.7",             # K
+    "DHBA: Lv.8",             # L
+    "DHBA: Lv.9",             # M
+    "DHBA: Lv.10",            # N
+    "DHBA: Lv.11",            # O
+    "DHBA: Lv.12",            # P
+    "DHBA: Lv.13",            # Q
+    "DHBA: Lv.14",            # R
+    "Sub-Circuits",           # S
+    "Super Class ",           # T (指定通り末尾スペースを保持)
+    "Uniform",                # U
+    "Transmitter",            # V
+    "Modulation Type",        # W
+    "Size",                   # X
+    "Output Semantics (0)",   # Y
+    "Physiological Data",     # Z
+    "Comments",               # AA
+    "Contributor",            # AB
+    "Project ID",             # AC
+]
+
 
 # ────────────────────────────────────────────────────────────────────────────
 # DB アクセス
@@ -160,6 +193,18 @@ def fetch_connections(conn) -> list[dict]:
         LEFT JOIN public.references_tbl r
                ON c.reference_id = r.reference_id
         ORDER BY c.sender_circuit_id, c.receiver_circuit_id, c.reference_id
+    """
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute(sql)
+        return [dict(row) for row in cur.fetchall()]
+
+
+def fetch_circuits(conn) -> list[dict]:
+    """circuits テーブルを取得する。列追加に追従しやすいよう SELECT * を使う。"""
+    sql = """
+        SELECT *
+        FROM public.circuits
+        ORDER BY circuit_id
     """
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(sql)
@@ -265,14 +310,59 @@ def write_wb_connections(ws, cons: Iterable[dict]) -> None:
         ws.cell(row=i, column=41, value=c.get("reviewer"))
 
 
+def _first_non_null(row: dict, keys: Sequence[str]) -> object | None:
+    for k in keys:
+        if k in row and row.get(k) is not None:
+            return row.get(k)
+    return None
+
+
+def write_wb_circuits(ws, circuits: Iterable[dict]) -> None:
+    _write_headers(ws, WB_CIRCUITS_HEADERS)
+    for i, c in enumerate(circuits, start=2):
+        ws.cell(row=i, column=1, value=c.get("circuit_id"))
+        ws.cell(row=i, column=2, value=c.get("source_of_id"))
+        ws.cell(row=i, column=3, value=c.get("names"))
+        ws.cell(row=i, column=4, value=c.get("dhba_graph_order"))
+        ws.cell(row=i, column=5, value=c.get("dhba_name"))
+
+        # DHBA Lv.2〜Lv.14 はスキーマ差異に備えて複数候補を順に参照する。
+        for level in range(2, 15):
+            value = _first_non_null(
+                c,
+                [
+                    f"dhba_lv_{level}",
+                    f"dhba_lv{level}",
+                    f"dhba_level_{level}",
+                    f"dhba_level{level}",
+                ],
+            )
+            ws.cell(row=i, column=4 + level, value=value)
+
+        ws.cell(row=i, column=19, value=c.get("sub_circuits"))
+        ws.cell(row=i, column=20, value=c.get("super_class"))
+        ws.cell(row=i, column=21, value=c.get("uniform"))
+        ws.cell(row=i, column=22, value=c.get("transmitter"))
+        ws.cell(row=i, column=23, value=c.get("modulation_type"))
+        ws.cell(row=i, column=24, value=c.get("size"))
+        ws.cell(
+            row=i,
+            column=25,
+            value=_first_non_null(c, ["output_semantics_0", "output_semantics0", "output_semantics"]),
+        )
+        ws.cell(row=i, column=26, value=c.get("physiological_data"))
+        ws.cell(row=i, column=27, value=c.get("comments"))
+        ws.cell(row=i, column=28, value=c.get("contributor"))
+        ws.cell(row=i, column=29, value=c.get("project_id"))
+
+
 # ────────────────────────────────────────────────────────────────────────────
 # 補助シートのコピー（テンプレート → 出力）
 # ────────────────────────────────────────────────────────────────────────────
 
-# 値ベースでコピーするシート。wbReferences / wbConnections は再生成するため除外。
+# 値ベースでコピーするシート。wbReferences / wbCircuits / wbConnections は再生成するため除外。
 SHEETS_TO_COPY = [
     "License",
-    "wbCircuits",
     "Ontologies",
     "Taxa",
     "Source of ID",
@@ -308,7 +398,7 @@ def copy_sheets_from_template(wb_out: Workbook, template_path: str) -> None:
 # メイン
 # ────────────────────────────────────────────────────────────────────────────
 
-def build_workbook(refs: list[dict], cons: list[dict],
+def build_workbook(refs: list[dict], cirs: list[dict], cons: list[dict],
                    template_path: str, output_path: str) -> None:
     wb = Workbook()
     # デフォルトの空シートを削除
@@ -320,16 +410,17 @@ def build_workbook(refs: list[dict], cons: list[dict],
     ws_cir   = wb.create_sheet(title="wbCircuits")  # 後でコピー上書き
     ws_con   = wb.create_sheet(title="wbConnections")
 
-    # wbReferences と wbConnections を書き込む
+    # wbReferences / wbCircuits / wbConnections を書き込む
     print(f"wbReferences: {len(refs)} rows を書き込み中...")
     write_wb_references(ws_ref, refs)
+    print(f"wbCircuits: {len(cirs)} rows を書き込み中...")
+    write_wb_circuits(ws_cir, cirs)
     print(f"wbConnections: {len(cons)} rows を書き込み中...")
     write_wb_connections(ws_con, cons)
 
-    # その他のシートをコピー（既に作成した License/wbCircuits は内容を埋める）
+    # その他のシートをコピー（既に作成した License は内容を埋める）
     # いったんプレースホルダを削除して copy_sheets_from_template に任せる
     wb.remove(ws_lic)
-    wb.remove(ws_cir)
     print("補助シートをテンプレートからコピー中...")
     copy_sheets_from_template(wb, template_path)
 
@@ -363,13 +454,16 @@ def main() -> None:
         print("references_tbl を取得...")
         refs = fetch_references(conn)
         print(f"  {len(refs)} 行")
+        print("circuits を取得...")
+        cirs = fetch_circuits(conn)
+        print(f"  {len(cirs)} 行")
         print("connections を取得（references_tbl と JOIN）...")
         cons = fetch_connections(conn)
         print(f"  {len(cons)} 行")
     finally:
         conn.close()
 
-    build_workbook(refs, cons, args.template, args.output)
+    build_workbook(refs, cirs, cons, args.template, args.output)
 
 
 if __name__ == "__main__":
