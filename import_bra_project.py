@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v2.3
+BRA-DB インポートスクリプト v2.4
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,13 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v2.4 (2026-05-19): AGE Cypher構文に準拠した書き込みへ修正
+        - dollar-quoted文字列 $$...$$ 内では psycopg2 の %s バインディングが
+          機能しないため、Python側で値を Cypher リテラルに変換するヘルパー
+          (_cypher_value / _cypher_props / _cypher_string_literal) を追加
+        - write_to_age・_write_edge を Cypher マップリテラル {key: value, ...}
+          を用いる形式に書き換え（JSON文字列を CREATE 句に埋め込む方式は廃止）
+        - LocalCircuit の MERGE は ON CREATE SET でプロパティを個別に代入
     v2.3 (2026-05-15): Projectシートを実テンプレート仕様（縦持ち）に対応
         - "Sheet Name" / "Review End Line" ヘッダー行をシート内から走査
         - キー名を ReviewEndline → Review End Line に変更
@@ -812,13 +819,73 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
 # 4. AGEグラフ層への書き込み
 # =============================================================================
 
+# AGE の cypher('graph', $$ ... $$) の dollar-quoted 文字列の中では、
+# psycopg2 の %s パラメータバインディングが機能しない。
+# また AGE の Cypher 構文ではノード/リレーションのプロパティをマップリテラル
+#   {key: value, ...}
+# として記述する必要がある（キーは識別子、値だけが型ごとに適切なリテラル）。
+# このため、Python の値を Cypher リテラルへ変換するヘルパーを用意し、
+# 呼び出し側で f-string により Cypher クエリを組み立てる。
+
+def _cypher_string_literal(s: str) -> str:
+    """Pythonの文字列を、Cypherのシングルクォート文字列リテラルに変換する。
+
+    Cypherインジェクション対策として、バックスラッシュ・シングルクォート・
+    制御文字（改行・キャリッジリターン・タブ）をエスケープする。
+    バックスラッシュは他のエスケープを行う前に処理する必要があるため最初に置換する。
+    """
+    out = s.replace("\\", "\\\\")
+    out = out.replace("'", "\\'")
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    out = out.replace("\t", "\\t")
+    return "'" + out + "'"
+
+
+def _cypher_value(v) -> str:
+    """Pythonの値を Cypher リテラル表記へ変換する。
+
+    対応する型:
+      - None        → null
+      - bool        → true / false
+      - int / float → 数値リテラル
+      - list        → [v1, v2, ...]
+      - その他      → 文字列としてシングルクォートで囲み、必要なエスケープを行う
+    """
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(_cypher_value(x) for x in v) + "]"
+    return _cypher_string_literal(str(v))
+
+
+def _cypher_props(d: dict) -> str:
+    """dict を Cypher マップリテラル {key: value, ...} に変換する。
+
+    キーは Cypher の識別子として扱われるためクォートしない。
+    値は型ごとに _cypher_value で適切なリテラル表記に変換される。
+    """
+    items = [f"{k}: {_cypher_value(v)}" for k, v in d.items()]
+    return "{" + ", ".join(items) + "}"
+
+
 def write_to_age(cur, bundle: ProjectBundle) -> None:
-    """BRANode・BIFCircuit・LocalCircuitノードとエッジをAGEに書き込む"""
+    """BRANode・BIFCircuit・LocalCircuitノードとエッジをAGEに書き込む。
+
+    AGE の cypher('graph', $$ ... $$) の dollar-quoted 文字列内では psycopg2 の
+    %s バインディングが効かないため、各値は _cypher_value/_cypher_props で
+    Cypher リテラルへ変換し、f-string で SQL を組み立てる。
+    文字列値のエスケープは _cypher_string_literal が担当する。
+    """
     logger.info("AGEグラフ層に書き込みます")
     now = datetime.now().isoformat()
 
     for node in bundle.nodes:
-        props = json.dumps({
+        props = _cypher_props({
             "node_id":          node.node_id,
             "project_id":       node.project_id,
             "node_role":        node.node_role,
@@ -832,36 +899,40 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
             "contributor":      bundle.project.contributor,
             "created_at":       now,
             "updated_at":       now,
-        }, ensure_ascii=False)
-        cur.execute("""
+        })
+        cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
-                CREATE (n:BRANode %s) RETURN n
+                CREATE (n:BRANode {props}) RETURN n
             $$) AS (n agtype)
-        """, (props,))
+        """)
     logger.info(f"BRANode {len(bundle.nodes)}件 INSERT完了")
 
     for lc in bundle.local_circuits:
-        props = json.dumps({
-            "circuit_id":   lc.circuit_id,
-            "source_of_id": lc.source_of_id,
-            "is_uniform":   lc.is_uniform,
-            "transmitter":  lc.transmitter,
-        }, ensure_ascii=False)
-        cur.execute("""
+        # MERGE のマッチキーは circuit_id のみ。マッチ後に他のプロパティを SET する。
+        # （ON CREATE SET でマップ全体を代入すると、AGE バージョンによりマッチキーを
+        #  上書きしようとして警告が出ることがあるため、SET 句で個別に指定する）
+        key   = _cypher_value(lc.circuit_id)
+        sets  = ", ".join([
+            f"lc.source_of_id = {_cypher_value(lc.source_of_id)}",
+            f"lc.is_uniform = {_cypher_value(lc.is_uniform)}",
+            f"lc.transmitter = {_cypher_value(lc.transmitter)}",
+        ])
+        cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
-                MERGE (lc:LocalCircuit {circuit_id: %s})
-                ON CREATE SET lc = %s
+                MERGE (lc:LocalCircuit {{circuit_id: {key}}})
+                ON CREATE SET {sets}
                 RETURN lc
             $$) AS (lc agtype)
-        """, (lc.circuit_id, props))
+        """)
     logger.info(f"LocalCircuit {len(bundle.local_circuits)}件 MERGE完了")
 
     for circuit_id in bundle.bif_circuit_ids:
-        cur.execute("""
+        key = _cypher_value(circuit_id)
+        cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
-                MERGE (b:BIFCircuit {circuit_id: %s}) RETURN b
+                MERGE (b:BIFCircuit {{circuit_id: {key}}}) RETURN b
             $$) AS (b agtype)
-        """, (circuit_id,))
+        """)
     logger.info(f"BIFCircuit {len(bundle.bif_circuit_ids)}件 MERGE完了")
 
     for edge in bundle.edges:
@@ -870,34 +941,41 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
 
 
 def _write_edge(cur, edge: BRAEdge) -> None:
-    """エッジ種別に応じてAGEにエッジを書き込む"""
+    """エッジ種別に応じてAGEにエッジを書き込む。
+
+    マッチキー（node_id・circuit_id）とエッジプロパティはすべて Cypher リテラルとして
+    Python 側で組み立てる（write_to_age と同じ理由）。
+    """
+    from_id = _cypher_value(edge.from_node_id)
+    to_id   = _cypher_value(edge.to_node_id)
+
     if edge.edge_type == "SUBNODE":
-        props = json.dumps({"order": edge.order}, ensure_ascii=False)
-        cur.execute("""
+        props = _cypher_props({"order": edge.order})
+        cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
-                MATCH (a:BRANode {node_id: %s})
-                MATCH (b:BRANode {node_id: %s})
-                CREATE (a)-[:SUBNODE %s]->(b)
+                MATCH (a:BRANode {{node_id: {from_id}}})
+                MATCH (b:BRANode {{node_id: {to_id}}})
+                CREATE (a)-[:SUBNODE {props}]->(b)
             $$) AS (result agtype)
-        """, (edge.from_node_id, edge.to_node_id, props))
+        """)
 
     elif edge.edge_type == "PROJECTS_TO":
-        cur.execute("""
+        cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
-                MATCH (a:BRANode {node_id: %s})
-                MATCH (b {node_id: %s})
+                MATCH (a:BRANode {{node_id: {from_id}}})
+                MATCH (b {{node_id: {to_id}}})
                 CREATE (a)-[:PROJECTS_TO]->(b)
             $$) AS (result agtype)
-        """, (edge.from_node_id, edge.to_node_id))
+        """)
 
     elif edge.edge_type == "MAPS_TO_BIF":
-        cur.execute("""
+        cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
-                MATCH (a:BRANode {node_id: %s})
-                MATCH (b:BIFCircuit {circuit_id: %s})
+                MATCH (a:BRANode {{node_id: {from_id}}})
+                MATCH (b:BIFCircuit {{circuit_id: {to_id}}})
                 CREATE (a)-[:MAPS_TO_BIF]->(b)
             $$) AS (result agtype)
-        """, (edge.from_node_id, edge.to_node_id))
+        """)
 
 
 # =============================================================================
@@ -937,7 +1015,7 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
         ) VALUES (%s, 'manual', %s, %s, %s, 0, %s)
     """, (
         project_key, bundle.project.contributor, source_path, records_inserted,
-        f"Imported via import_bra_project.py v2.3 at {datetime.now().isoformat()}"
+        f"Imported via import_bra_project.py v2.4 at {datetime.now().isoformat()}"
     ))
     logger.info("import_log記録完了")
 
@@ -1013,7 +1091,7 @@ def import_project(args, db_config: dict) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="BRA-DB インポートスクリプト v2.3",
+        description="BRA-DB インポートスクリプト v2.4",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用例:
