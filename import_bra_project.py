@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v2.4
+BRA-DB インポートスクリプト v2.5
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,13 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v2.5 (2026-05-23): 整合性チェックを2引数 cypher() に対応
+        - check_integrity() が3引数版 cypher()（jsonbパラメータ渡し）を
+          使っていたが、この環境のAGEには存在せず関数解決に失敗していたため修正
+        - 相関サブクエリ内で cypher() に外側SQLの列を渡す構造をやめ、
+          AGE側のBRANode件数とSQL側(bradb_bra_node_history)のノード件数を
+          それぞれ取得して Python 側で突き合わせる方式に変更
+        - project_id は _cypher_value で Cypher リテラルとして埋め込む
     v2.4 (2026-05-19): AGE Cypher構文に準拠した書き込みへ修正
         - dollar-quoted文字列 $$...$$ 内では psycopg2 の %s バインディングが
           機能しないため、Python側で値を Cypher リテラルに変換するヘルパー
@@ -1015,7 +1022,7 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
         ) VALUES (%s, 'manual', %s, %s, %s, 0, %s)
     """, (
         project_key, bundle.project.contributor, source_path, records_inserted,
-        f"Imported via import_bra_project.py v2.4 at {datetime.now().isoformat()}"
+        f"Imported via import_bra_project.py v2.5 at {datetime.now().isoformat()}"
     ))
     logger.info("import_log記録完了")
 
@@ -1025,22 +1032,46 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
 # =============================================================================
 
 def check_integrity(cur, project_id: str) -> bool:
-    """SQL-AGE整合性チェック。不整合があればFalseを返す。"""
+    """SQL層とAGE層の整合性チェック。不整合があればFalseを返す。
+
+    この環境のAGEには3引数版 cypher()（パラメータ渡し）が存在しないため、
+    2引数版 cypher() を使い、project_id は Python 側で Cypher リテラルとして埋め込む。
+    また cypher() を外側SQLの相関サブクエリに置くと外側の列を参照できないため、
+    AGE側のノード件数とSQL側の履歴件数をそれぞれ取得して Python で突き合わせる。
+    """
+    pid_literal = _cypher_value(project_id)
+
+    # AGE層: この project_id を持つ BRANode の件数
+    # agtype の数値は ::text::int を経由して確実に int 化する
+    cur.execute(f"""
+        SELECT cnt::text::int AS cnt
+        FROM cypher('bradb_graph', $$
+            MATCH (n:BRANode {{project_id: {pid_literal}}})
+            RETURN count(n)
+        $$) AS (cnt agtype)
+    """)
+    age_count = cur.fetchone()["cnt"]
+
+    # SQL層: 同じ project_id の最新バージョンノード件数（履歴テーブルから）
     cur.execute("""
-        SELECT COUNT(*) AS cnt
-        FROM bradb_projects p
+        SELECT COUNT(DISTINCT h.node_id) AS cnt
+        FROM bradb_bra_node_history h
+        JOIN bradb_projects p ON p.project_key = h.project_key
         WHERE p.project_id = %s
-        AND NOT EXISTS (
-            SELECT 1 FROM cypher('bradb_graph', $$
-                MATCH (n:BRANode {project_id: $pid}) RETURN n
-            $$, jsonb_build_object('pid', p.project_id)) AS (n agtype)
-        )
     """, (project_id,))
-    ok = cur.fetchone()["cnt"] == 0
+    sql_count = cur.fetchone()["cnt"]
+
+    ok = (age_count == sql_count)
     if ok:
-        logger.info(f"整合性チェック通過: project_id={project_id}")
+        logger.info(
+            f"整合性チェック通過: project_id={project_id} "
+            f"(AGE BRANode={age_count}, SQL history nodes={sql_count})"
+        )
     else:
-        logger.error(f"整合性チェック失敗: project_id={project_id}")
+        logger.error(
+            f"整合性チェック失敗: project_id={project_id} "
+            f"(AGE BRANode={age_count}, SQL history nodes={sql_count})"
+        )
     return ok
 
 
@@ -1091,7 +1122,7 @@ def import_project(args, db_config: dict) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="BRA-DB インポートスクリプト v2.4",
+        description="BRA-DB インポートスクリプト v2.5",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用例:
