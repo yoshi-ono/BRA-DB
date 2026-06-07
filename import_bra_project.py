@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v2.5
+BRA-DB インポートスクリプト v2.6
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,14 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v2.6 (2026-06-07): WholeBIF-RDB BIFCircuit ID照合を追加
+        - verify_bif_circuits() を新設（2.5節）
+        - FRGシートの MAPS_TO_BIF が参照するBIFCircuit IDをWholeBIF-RDBの
+          circuitsテーブルに照合し、不在IDをWARNINGで報告する
+        - WholeBIF-RDB接続情報（--wb_host/--wb_dbname/--wb_user/--wb_password）は
+          すべてオプション。未指定時は照合スキップ（既存動作に影響なし）
+        - 接続失敗・クエリエラー・不在IDはいずれもWARNING扱いで、インポートは中断しない
+        - BRA-DBのトランザクションとは独立した別接続で実行
     v2.5 (2026-05-23): 整合性チェックを2引数 cypher() に対応
         - check_integrity() が3引数版 cypher()（jsonbパラメータ渡し）を
           使っていたが、この環境のAGEには存在せず関数解決に失敗していたため修正
@@ -758,8 +766,77 @@ def validate(bundle: ProjectBundle) -> None:
 
 
 # =============================================================================
-# 3. SQL層への書き込み
+# 2.5 WholeBIF-RDB 照合（BIFCircuit ID の実在確認）
 # =============================================================================
+
+def verify_bif_circuits(bundle: ProjectBundle, wb_config: dict) -> None:
+    """
+    FRGシートの MAPS_TO_BIF エッジが参照するBIFCircuit IDがWholeBIF-RDBの
+    circuitsテーブルに実在するかを照合し、不在IDをWARNINGで報告する。
+
+    設計方針:
+    - WholeBIF-RDB接続情報（wb_config）が不完全な場合は照合をスキップ
+    - 接続・クエリ失敗はWARNINGを出して継続（インポートは中断しない）
+    - 不在IDが見つかった場合もWARNINGのみ（BIF未登録データは一時的に存在しうる）
+    - BRA-DBのトランザクションとは完全に独立した別接続・読み取り専用
+
+    wb_config のキー:
+        host, port, dbname, user, password
+        いずれかが Falsy の場合は照合をスキップする。
+    """
+    required_keys = ("host", "dbname", "user", "password")
+    if not all(wb_config.get(k) for k in required_keys):
+        logger.info(
+            "WholeBIF-RDB接続情報が指定されていません。BIFCircuit ID照合をスキップします "
+            "（照合を有効にするには --wb_host / --wb_dbname / --wb_user / --wb_password を指定）"
+        )
+        return
+
+    circuit_ids = list(bundle.bif_circuit_ids)
+    if not circuit_ids:
+        logger.info("照合対象のBIFCircuit IDがありません（MAPS_TO_BIFエッジなし）")
+        return
+
+    logger.info(
+        f"WholeBIF-RDBにBIFCircuit IDの実在を照合します: {len(circuit_ids)}件 "
+        f"→ {wb_config['host']}/{wb_config['dbname']}"
+    )
+
+    try:
+        wb_conn = psycopg2.connect(**wb_config)
+    except Exception as e:
+        logger.warning(f"WholeBIF-RDB接続に失敗しました。照合をスキップします: {e}")
+        return
+
+    try:
+        with wb_conn.cursor() as cur:
+            cur.execute(
+                "SELECT circuit_id FROM circuits WHERE circuit_id = ANY(%s)",
+                (circuit_ids,)
+            )
+            found_ids = {row[0] for row in cur.fetchall()}
+
+        missing_ids = set(circuit_ids) - found_ids
+        if missing_ids:
+            logger.warning(
+                f"WholeBIF-RDBのcircuitsテーブルに存在しないCircuit IDが"
+                f"{len(missing_ids)}件あります: {sorted(missing_ids)}"
+            )
+            logger.warning(
+                "対象IDはBIF未登録の可能性があります。"
+                "WholeBIF-RDB側のデータ整備または Circuit ID の確認を検討してください。"
+            )
+        else:
+            logger.info(
+                f"WholeBIF-RDB照合完了: 全{len(circuit_ids)}件のBIFCircuit IDが"
+                f"circuitsテーブルで確認されました"
+            )
+    except Exception as e:
+        logger.warning(f"WholeBIF-RDB照合クエリでエラーが発生しました。照合をスキップします: {e}")
+    finally:
+        wb_conn.close()
+
+
 
 def write_to_sql(cur, bundle: ProjectBundle) -> int:
     """bradb_projectsにINSERT し project_keyを返す。LocalCircuit・文献も書き込む。"""
@@ -1022,7 +1099,7 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
         ) VALUES (%s, 'manual', %s, %s, %s, 0, %s)
     """, (
         project_key, bundle.project.contributor, source_path, records_inserted,
-        f"Imported via import_bra_project.py v2.5 at {datetime.now().isoformat()}"
+        f"Imported via import_bra_project.py v2.6 at {datetime.now().isoformat()}"
     ))
     logger.info("import_log記録完了")
 
@@ -1094,6 +1171,16 @@ def import_project(args, db_config: dict) -> None:
     )
     validate(bundle)
 
+    # WholeBIF-RDB 照合（接続情報が提供された場合のみ実行・エラーは非致命的）
+    wb_config = {
+        "host":     getattr(args, "wb_host",     None),
+        "port":     getattr(args, "wb_port",     5432),
+        "dbname":   getattr(args, "wb_dbname",   None),
+        "user":     getattr(args, "wb_user",     None),
+        "password": getattr(args, "wb_password", None),
+    }
+    verify_bif_circuits(bundle, wb_config)
+
     conn = psycopg2.connect(**db_config)
     try:
         with conn:
@@ -1122,22 +1209,26 @@ def import_project(args, db_config: dict) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="BRA-DB インポートスクリプト v2.5",
+        description="BRA-DB インポートスクリプト v2.6",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-使用例:
+使用例（WholeBIF-RDB照合あり）:
   python import_bra_project.py \\
     --dir ./csv \\
-    --project_id HY24CA1MemoryEncoding \\
-    --roi_circuit_id CA1 \\
-    --tlf "Pattern Separationを実現する" \\
-    --contributor "Hiroshi Yamakawa" \\
+    --project_id YT25ITcAssociativeMemory \\
+    --roi_circuit_id ITC \\
+    --tlf "連合記憶を実現する" \\
+    --contributor "Yoshimasa Tawatsuji" \\
     --host localhost --port 5432 \\
-    --dbname bradb --user onodera --password xxxxxxxx
+    --dbname bradb --user onodera --password xxxxxxxx \\
+    --wb_host <WholeBIF-RDBホスト> --wb_dbname wholebif \\
+    --wb_user <ユーザー名> --wb_password <パスワード>
 
+--wb_* 引数を省略するとBIFCircuit ID照合がスキップされます。
 各シートの読み取り範囲は {project_id}_project.csv の Review End Line で制御します。
         """
     )
+    # BRA-DB接続（必須）
     parser.add_argument("--dir",             required=True,  help="CSVファイルが格納されたディレクトリ")
     parser.add_argument("--project_id",      required=True,  help="プロジェクトID")
     parser.add_argument("--roi_circuit_id",  required=True,  help="対象脳領域のCircuit ID")
@@ -1147,11 +1238,17 @@ def main():
     parser.add_argument("--tlf_label",       default=None,   help="TLFの短縮ラベル（省略可）")
     parser.add_argument("--cobrac_generated", action="store_true", help="CoBRAC自動生成の場合に指定")
     parser.add_argument("--cultivate_source", default=None, choices=["HARVEST", "GRAFT"])
-    parser.add_argument("--host",     default="localhost")
-    parser.add_argument("--port",     default=5432, type=int)
-    parser.add_argument("--dbname",   default="bradb")
-    parser.add_argument("--user",     required=True)
-    parser.add_argument("--password", required=True)
+    parser.add_argument("--host",     default="localhost", help="BRA-DB ホスト（デフォルト: localhost）")
+    parser.add_argument("--port",     default=5432, type=int, help="BRA-DB ポート（デフォルト: 5432）")
+    parser.add_argument("--dbname",   default="bradb",      help="BRA-DB DB名（デフォルト: bradb）")
+    parser.add_argument("--user",     required=True,        help="BRA-DB ユーザー名")
+    parser.add_argument("--password", required=True,        help="BRA-DB パスワード")
+    # WholeBIF-RDB接続（任意・BIFCircuit ID照合用）
+    parser.add_argument("--wb_host",     default=None, help="WholeBIF-RDB ホスト（省略時は照合スキップ）")
+    parser.add_argument("--wb_port",     default=5432, type=int, help="WholeBIF-RDB ポート（デフォルト: 5432）")
+    parser.add_argument("--wb_dbname",   default=None, help="WholeBIF-RDB DB名")
+    parser.add_argument("--wb_user",     default=None, help="WholeBIF-RDB ユーザー名")
+    parser.add_argument("--wb_password", default=None, help="WholeBIF-RDB パスワード")
     args = parser.parse_args()
 
     import_project(args, {
