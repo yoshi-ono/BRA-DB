@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v2.6
+BRA-DB インポートスクリプト v3.0
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,15 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.0 (2026-07-04): 回路のLocal/BIF分類軸をWholeBIF-RDB実在ベースへ変更（破壊的）
+        - Source of IDによる分類（makeshift/collection/reference弾き）を撤廃
+        - verify_bif_circuits() を classify_circuits() に置き換え、分類判定器として必須化
+          （--wb_* 未指定・接続失敗はエラーで停止。任意スキップを廃止）
+        - WholeBIFに実在する回路→BIFCircuit、実在しない回路→LocalCircuitへ振り分け
+        - FRG U.ノード参照回路の無条件BIF化を廃止。実在照合の結果で
+          MAPS_TO_BIF / MAPS_TO_LOCAL に解決（MAPS_TO_LOCALエッジを追加）
+        - 外部オントロジー群にBNAを追加（DHBA/MBA/UBERON/BNA。整合性警告に使用）
+        - LocalのSource of ID（文献引用[...]等）をenum(reference等)へ正規化してSQL格納
     v2.6 (2026-06-07): WholeBIF-RDB BIFCircuit ID照合を追加
         - verify_bif_circuits() を新設（2.5節）
         - FRGシートの MAPS_TO_BIF が参照するBIFCircuit IDをWholeBIF-RDBの
@@ -94,6 +103,7 @@ import csv
 import json
 import logging
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -211,9 +221,9 @@ class BRAEdge:
 
 @dataclass
 class LocalCircuitData:
-    """ローカル定義Circuit（Circuitsシート由来・makeshift/collection/referenceのみ）"""
+    """Circuit定義（Circuitsシート由来・全件）。Local/BIFの分類は実在照合で後段決定する。"""
     circuit_id: str
-    source_of_id: str                       # makeshift / collection / reference
+    source_of_id: str                       # 生値（citation [...] 等）。SQL格納時にenumへ正規化
     names: Optional[str] = None
     graph_order: Optional[float] = None
     is_uniform: bool = False
@@ -521,8 +531,7 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
 def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[int] = None) -> list:
     """
     Circuitsシートを読み込みLocalCircuitDataのリストを返す。
-    DHBA/MBA/UBERON由来はWholeBIF-RDB参照のため除外し、
-    makeshift/collection/referenceのみLocalCircuitとして登録する。
+    v3.0: 全回路を候補として読み込む（Local/BIFの振り分けは実在照合 classify_circuits で後段決定）。
 
     review_endline: シート上の絶対行番号（1-indexed・ヘッダー込み）。
                     指定された場合、シート上の review_endline 行までを取り込み対象とする。
@@ -539,9 +548,9 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
             circuit_id = _safe_get(row, COL_CIR_CIRCUIT_ID)
             if not circuit_id:
                 continue
-            source_of_id = _safe_get(row, COL_CIR_SOURCE_OF_ID, "").lower().strip()
-            if source_of_id not in ("makeshift", "collection", "reference"):
-                continue  # WholeBIF-RDB由来はスキップ
+            # v3.0: Source of IDによる弾きを撤廃（原因①）。全回路を候補として読み込み、
+            #       Local/BIF は後段の実在照合（classify_circuits）で決める。生値のまま保持。
+            source_of_id = _safe_get(row, COL_CIR_SOURCE_OF_ID, "").strip()
 
             uniform_val = _safe_get(row, COL_CIR_UNIFORM, "").lower()
             is_uniform = uniform_val in ("1", "1.0", "true", "yes")
@@ -712,9 +721,11 @@ def load_from_sheets(source: str, project_id: str) -> ProjectBundle:
 # =============================================================================
 
 VALID_NODE_ROLES   = {"Requirement", "Capability", "Unit", "Assembly"}
-VALID_EDGE_TYPES   = {"SUBNODE", "PROJECTS_TO", "MAPS_TO_BIF"}
+VALID_EDGE_TYPES   = {"SUBNODE", "PROJECTS_TO", "MAPS_TO_BIF", "MAPS_TO_LOCAL"}
 VALID_SOURCE_OF_ID = {"makeshift", "collection", "reference"}
 VALID_CULTIVATE    = {"HARVEST", "GRAFT", None}
+# v3.0: 外部オントロジー（この由来はWholeBIFに載る前提＝BIF側）。分類には使わず整合性警告に使用。
+ONTOLOGY_SOURCES   = {"dhba", "mba", "uberon", "bna"}
 
 
 def validate(bundle: ProjectBundle) -> None:
@@ -769,72 +780,120 @@ def validate(bundle: ProjectBundle) -> None:
 # 2.5 WholeBIF-RDB 照合（BIFCircuit ID の実在確認）
 # =============================================================================
 
-def verify_bif_circuits(bundle: ProjectBundle, wb_config: dict) -> None:
+def _normalize_local_source(raw: str) -> str:
+    """LocalCircuitの source_of_id を bradb_local_circuits の enum(makeshift/collection/reference)へ正規化する。
+
+    実データの「Source of ID」列は文献引用（例: [Amit, 1994]）を持つことがあり、
+    これは §4.1.3 の [Reference ID]（文献ベース定義）カテゴリに対応するため 'reference' とする。
     """
-    FRGシートの MAPS_TO_BIF エッジが参照するBIFCircuit IDがWholeBIF-RDBの
-    circuitsテーブルに実在するかを照合し、不在IDをWARNINGで報告する。
+    s = (raw or "").strip()
+    if re.match(r"^\[.*\]$", s):            # 文献引用 [...] → reference
+        return "reference"
+    low = s.lower()
+    if low in ("makeshift", "collection", "reference"):
+        return low
+    # 由来不明・空・オントロジー由来（Local化は本来異常）→ 暫定的定義として makeshift
+    return "makeshift"
 
-    設計方針:
-    - WholeBIF-RDB接続情報（wb_config）が不完全な場合は照合をスキップ
-    - 接続・クエリ失敗はWARNINGを出して継続（インポートは中断しない）
-    - 不在IDが見つかった場合もWARNINGのみ（BIF未登録データは一時的に存在しうる）
-    - BRA-DBのトランザクションとは完全に独立した別接続・読み取り専用
 
-    wb_config のキー:
-        host, port, dbname, user, password
-        いずれかが Falsy の場合は照合をスキップする。
+def classify_circuits(bundle: ProjectBundle, wb_config: dict) -> None:
+    """v3.0: WholeBIF-RDBへの実在照合により、回路をBIF/Localに分類する（分類判定器・必須）。
+
+    判定軸（田和辻さんの確認により確定）:
+      - Circuit ID が WholeBIF-RDB の circuits に実在する → BIFCircuit（ID参照）
+      - 実在しない（作りかけ・審査前など）             → LocalCircuit（本体に実体格納）
+    Source of ID は分類には使わない（メタ情報。整合性警告にのみ ONTOLOGY_SOURCES を使用）。
+
+    必須化（v2.6からの破壊的変更）:
+      - wb_config が不完全、または接続・クエリに失敗した場合はエラーで停止する
+        （任意スキップ・WARNING継続は廃止）。
+      - BRA-DBのトランザクションとは独立した別接続・読み取り専用。
+
+    本関数は bundle を破壊的に更新する:
+      - bundle.bif_circuit_ids : BIFCircuit頂点を作る対象（実在かつFRG参照された回路）
+      - bundle.local_circuits  : LocalCircuit頂点/行を作る対象（実在しない回路。source正規化済み）
+      - bundle.edges           : MAPS_TO_BIF のうち Local に該当するものを MAPS_TO_LOCAL へ付け替え
     """
     required_keys = ("host", "dbname", "user", "password")
     if not all(wb_config.get(k) for k in required_keys):
-        logger.info(
-            "WholeBIF-RDB接続情報が指定されていません。BIFCircuit ID照合をスキップします "
-            "（照合を有効にするには --wb_host / --wb_dbname / --wb_user / --wb_password を指定）"
+        raise ValueError(
+            "WholeBIF-RDB接続情報が不足しています。v3.0では実在照合が必須です。"
+            "--wb_host / --wb_dbname / --wb_user / --wb_password を指定してください。"
         )
-        return
 
-    circuit_ids = list(bundle.bif_circuit_ids)
-    if not circuit_ids:
-        logger.info("照合対象のBIFCircuit IDがありません（MAPS_TO_BIFエッジなし）")
+    # FRGのU.ノードが参照する回路（暫定的にMAPS_TO_BIFとして読み込まれている）
+    referenced_ids = set(bundle.bif_circuit_ids)
+    # Circuitsシートに定義された回路（全件・生source）
+    defs = {lc.circuit_id: lc for lc in bundle.local_circuits}
+    all_ids = referenced_ids | set(defs.keys())
+
+    if not all_ids:
+        logger.info("照合対象のCircuitがありません")
+        bundle.bif_circuit_ids = []
+        bundle.local_circuits = []
         return
 
     logger.info(
-        f"WholeBIF-RDBにBIFCircuit IDの実在を照合します: {len(circuit_ids)}件 "
+        f"WholeBIF-RDBに実在照合します: {len(all_ids)}件 "
         f"→ {wb_config['host']}/{wb_config['dbname']}"
     )
-
     try:
         wb_conn = psycopg2.connect(**wb_config)
     except Exception as e:
-        logger.warning(f"WholeBIF-RDB接続に失敗しました。照合をスキップします: {e}")
-        return
-
+        raise RuntimeError(f"WholeBIF-RDB接続に失敗しました（v3.0では必須）: {e}") from e
     try:
         with wb_conn.cursor() as cur:
             cur.execute(
                 "SELECT circuit_id FROM circuits WHERE circuit_id = ANY(%s)",
-                (circuit_ids,)
+                (list(all_ids),)
             )
-            found_ids = {row[0] for row in cur.fetchall()}
-
-        missing_ids = set(circuit_ids) - found_ids
-        if missing_ids:
-            logger.warning(
-                f"WholeBIF-RDBのcircuitsテーブルに存在しないCircuit IDが"
-                f"{len(missing_ids)}件あります: {sorted(missing_ids)}"
-            )
-            logger.warning(
-                "対象IDはBIF未登録の可能性があります。"
-                "WholeBIF-RDB側のデータ整備または Circuit ID の確認を検討してください。"
-            )
-        else:
-            logger.info(
-                f"WholeBIF-RDB照合完了: 全{len(circuit_ids)}件のBIFCircuit IDが"
-                f"circuitsテーブルで確認されました"
-            )
+            present = {row[0] for row in cur.fetchall()}
     except Exception as e:
-        logger.warning(f"WholeBIF-RDB照合クエリでエラーが発生しました。照合をスキップします: {e}")
+        raise RuntimeError(f"WholeBIF-RDB照合クエリでエラー（v3.0では必須）: {e}") from e
     finally:
         wb_conn.close()
+
+    bif_ids   = all_ids & present          # 実在 → BIF
+    local_ids = all_ids - present          # 不在 → Local
+
+    # BIFCircuit頂点は「FRGから参照され、かつ実在する」回路のみ作る（参照専用ノード）
+    bundle.bif_circuit_ids = sorted(referenced_ids & bif_ids)
+
+    # LocalCircuit（頂点/行）: 実在しない回路。Circuits定義があれば属性つき、無ければ最小。
+    local_list = []
+    for cid in sorted(local_ids):
+        if cid in defs:
+            lc = defs[cid]
+            raw_src = lc.source_of_id
+            if (raw_src or "").strip().lower() in ONTOLOGY_SOURCES:
+                logger.warning(
+                    f"回路 {cid} はオントロジー由来({raw_src})だがWholeBIFに不在。"
+                    "本来BIFのはずで要確認（暫定Localとして格納）。"
+                )
+            lc.source_of_id = _normalize_local_source(raw_src)
+            if lc.contributor is None:
+                lc.contributor = bundle.project.contributor
+            local_list.append(lc)
+        else:
+            # FRGから参照されるがCircuitsシート未定義 → 最小情報でLocal登録
+            local_list.append(LocalCircuitData(
+                circuit_id=cid,
+                source_of_id="makeshift",
+                contributor=bundle.project.contributor,
+            ))
+    bundle.local_circuits = local_list
+
+    # エッジ再分類: MAPS_TO_BIF のうち参照先がLocalなら MAPS_TO_LOCAL に付け替える
+    reclassified = 0
+    for edge in bundle.edges:
+        if edge.edge_type == "MAPS_TO_BIF" and edge.to_node_id in local_ids:
+            edge.edge_type = "MAPS_TO_LOCAL"
+            reclassified += 1
+
+    logger.info(
+        f"分類完了: BIF={len(bundle.bif_circuit_ids)}件, Local={len(bundle.local_circuits)}件"
+        f"（MAPS_TO_LOCALへ付け替え {reclassified}件）"
+    )
 
 
 
@@ -1061,6 +1120,16 @@ def _write_edge(cur, edge: BRAEdge) -> None:
             $$) AS (result agtype)
         """)
 
+    elif edge.edge_type == "MAPS_TO_LOCAL":
+        # v3.0: U.ノードが参照する回路がWholeBIF未登録（Local）の場合の対応関係
+        cur.execute(f"""
+            SELECT * FROM cypher('bradb_graph', $$
+                MATCH (a:BRANode {{node_id: {from_id}}})
+                MATCH (b:LocalCircuit {{circuit_id: {to_id}}})
+                CREATE (a)-[:MAPS_TO_LOCAL]->(b)
+            $$) AS (result agtype)
+        """)
+
 
 # =============================================================================
 # 5. 履歴記録
@@ -1169,9 +1238,7 @@ def import_project(args, db_config: dict) -> None:
         cobrac_generated=getattr(args, "cobrac_generated", False),
         cultivate_source=getattr(args, "cultivate_source", None),
     )
-    validate(bundle)
-
-    # WholeBIF-RDB 照合（接続情報が提供された場合のみ実行・エラーは非致命的）
+    # v3.0: WholeBIF-RDB実在照合を必須の分類判定器として実行（接続前・トランザクション外）
     wb_config = {
         "host":     getattr(args, "wb_host",     None),
         "port":     getattr(args, "wb_port",     5432),
@@ -1179,13 +1246,14 @@ def import_project(args, db_config: dict) -> None:
         "user":     getattr(args, "wb_user",     None),
         "password": getattr(args, "wb_password", None),
     }
-    verify_bif_circuits(bundle, wb_config)
+    classify_circuits(bundle, wb_config)   # BIF/Localの分類とMAPS_TO_*の解決を確定
+    validate(bundle)                        # 分類確定後に検証
 
     conn = psycopg2.connect(**db_config)
     try:
         with conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("LOAD 'age'")
+                ## cur.execute("LOAD 'age'")
                 cur.execute("SET search_path = ag_catalog, \"$user\", public")
                 project_key = write_to_sql(cur, bundle)
                 write_to_age(cur, bundle)
@@ -1209,7 +1277,7 @@ def import_project(args, db_config: dict) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="BRA-DB インポートスクリプト v2.6",
+        description="BRA-DB インポートスクリプト v3.0",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用例（WholeBIF-RDB照合あり）:
@@ -1224,7 +1292,7 @@ def main():
     --wb_host <WholeBIF-RDBホスト> --wb_dbname wholebif \\
     --wb_user <ユーザー名> --wb_password <パスワード>
 
---wb_* 引数を省略するとBIFCircuit ID照合がスキップされます。
+【v3.0】--wb_*（WholeBIF-RDB接続）は必須です。実在照合で回路をLocal/BIFに分類します。
 各シートの読み取り範囲は {project_id}_project.csv の Review End Line で制御します。
         """
     )
@@ -1243,13 +1311,20 @@ def main():
     parser.add_argument("--dbname",   default="bradb",      help="BRA-DB DB名（デフォルト: bradb）")
     parser.add_argument("--user",     required=True,        help="BRA-DB ユーザー名")
     parser.add_argument("--password", required=True,        help="BRA-DB パスワード")
-    # WholeBIF-RDB接続（任意・BIFCircuit ID照合用）
-    parser.add_argument("--wb_host",     default=None, help="WholeBIF-RDB ホスト（省略時は照合スキップ）")
+    # WholeBIF-RDB接続（v3.0で必須・回路のLocal/BIF分類に使用）
+    parser.add_argument("--wb_host",     default=None, help="WholeBIF-RDB ホスト（必須）")
     parser.add_argument("--wb_port",     default=5432, type=int, help="WholeBIF-RDB ポート（デフォルト: 5432）")
-    parser.add_argument("--wb_dbname",   default=None, help="WholeBIF-RDB DB名")
-    parser.add_argument("--wb_user",     default=None, help="WholeBIF-RDB ユーザー名")
-    parser.add_argument("--wb_password", default=None, help="WholeBIF-RDB パスワード")
+    parser.add_argument("--wb_dbname",   default=None, help="WholeBIF-RDB DB名（必須）")
+    parser.add_argument("--wb_user",     default=None, help="WholeBIF-RDB ユーザー名（必須）")
+    parser.add_argument("--wb_password", default=None, help="WholeBIF-RDB パスワード（必須）")
     args = parser.parse_args()
+
+    # v3.0: WholeBIF-RDB接続は必須（実在照合で回路を分類するため）
+    if not (args.wb_host and args.wb_dbname and args.wb_user and args.wb_password):
+        parser.error(
+            "v3.0では WholeBIF-RDB接続が必須です: "
+            "--wb_host / --wb_dbname / --wb_user / --wb_password を指定してください"
+        )
 
     import_project(args, {
         "host": args.host, "port": args.port,
