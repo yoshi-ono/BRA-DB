@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.0
+BRA-DB インポートスクリプト v3.0.1
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,12 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.0.1 (2026-07-18): AGE非互換の MERGE ... ON CREATE SET を修正（バグ修正）
+        - write_to_age() の LocalCircuit 書き込みが AGE 未サポートの
+          `ON CREATE SET` を使用しており、syntax error at or near "ON" で
+          ROLLBACK していた（v3.0でLocalCircuitが実データ生成され初めて発現）。
+        - MERGE（ノード作成・重複排除）と SET（プロパティ代入）を、
+          それぞれ独立した cypher() 呼び出しに分割して回避。
     v3.0 (2026-07-04): 回路のLocal/BIF分類軸をWholeBIF-RDB実在ベースへ変更（破壊的）
         - Source of IDによる分類（makeshift/collection/reference弾き）を撤廃
         - verify_bif_circuits() を classify_circuits() に置き換え、分類判定器として必須化
@@ -1051,9 +1057,13 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
     logger.info(f"BRANode {len(bundle.nodes)}件 INSERT完了")
 
     for lc in bundle.local_circuits:
-        # MERGE のマッチキーは circuit_id のみ。マッチ後に他のプロパティを SET する。
-        # （ON CREATE SET でマップ全体を代入すると、AGE バージョンによりマッチキーを
-        #  上書きしようとして警告が出ることがあるため、SET 句で個別に指定する）
+        # AGE は MERGE の ON CREATE SET / ON MATCH SET 副句を未サポート
+        # （`ON` の位置で syntax error になる）。このため
+        #   1) MERGE でノードを作成 or 一致（プロパティは付けない）
+        #   2) MATCH + SET でプロパティを代入
+        # の 2 つの cypher() 呼び出しに分割する。どちらも AGE が確実に解釈できる句のみ。
+        # SET は作成時・一致時の双方で実行されるため、同一 circuit_id の再取り込み時は
+        # 最新値で更新される挙動になる（インポート文脈では許容）。
         key   = _cypher_value(lc.circuit_id)
         sets  = ", ".join([
             f"lc.source_of_id = {_cypher_value(lc.source_of_id)}",
@@ -1063,7 +1073,13 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
         cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
                 MERGE (lc:LocalCircuit {{circuit_id: {key}}})
-                ON CREATE SET {sets}
+                RETURN lc
+            $$) AS (lc agtype)
+        """)
+        cur.execute(f"""
+            SELECT * FROM cypher('bradb_graph', $$
+                MATCH (lc:LocalCircuit {{circuit_id: {key}}})
+                SET {sets}
                 RETURN lc
             $$) AS (lc agtype)
         """)
