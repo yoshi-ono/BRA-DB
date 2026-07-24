@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.0.1
+BRA-DB インポートスクリプト v3.1
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,27 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.1 (2026-07-20): Connections取り込み・BIFのみプロジェクト・認可フラグ（機能追加＋不具合修正）
+  1. Connectionsシートの取り込みを実装（付録E の列定義に準拠）。
+     Circuit間の投射を PROJECTS エッジとしてAGEに書き込む。
+  2. プロジェクト種別 project_kind（bra / bif）を導入。
+     BRA駆動開発が認める「BIFのみを登録するプロジェクト」に対応し、
+     project_kind='bif' では tlf_description を省略できる。
+  3. 実在照合の参照先を WholeBIF-RDB（外部）から BRA-DB 自身へ変更。
+     承認済みBIFプロジェクト由来のCircuit（circuit_kind='bif' かつ
+     approval_status='approved'）と照合する。--wb_* は廃止。
+  4. 認可フラグ（approval_status / approval_source / verified_at）を
+     Circuit・Connection の双方に付与。approval_source には project_id を
+     版数込みで記録し、暫定版→正式版の差し替え対象を機械的に特定できる。
+  5. node_role をBRAオントロジー 5.1.1節に合わせる（不具合修正）。
+     U. = Uniform（従来 Unit）、A. = Assembly。
+  6. AGE層に names / region / layer / circuit_kind / 認可フラグを投入。
+     従来 source_of_id / is_uniform / transmitter の3つしか載せておらず、
+     グラフから領野名を引けなかった。
+  7. Connection の Sender が Uniform Circuit であることを検証（エラーコード205）。
+     Collection Circuit は投射の起点になれない（オントロジー 4.1.2）。
+  8. write_import_log に記録する版数のハードコード（v2.6）を修正。
+
     v3.0.1 (2026-07-18): AGE非互換の MERGE ... ON CREATE SET を修正（バグ修正）
         - write_to_age() の LocalCircuit 書き込みが AGE 未サポートの
           `ON CREATE SET` を使用しており、syntax error at or near "ON" で
@@ -162,13 +183,40 @@ COL_REF_LIT_TYPE         = 3    # Literature Type
 COL_REF_BIBTEX           = 4    # BibTeX
 
 # Capability&Mechanismの区切り文字（オントロジー文書 5.6節）
+# Connectionsシート（付録E・手動入力列）
+# ★は必須項目。列番号は0-indexed（括弧内はスプレッドシート上の列）。
+COL_CON_SENDER            = 0    # A(1):  Sender Circuit ID   ★
+COL_CON_RECEIVER          = 3    # D(4):  Receiver Circuit ID ★
+COL_CON_REFERENCE_ID      = 7    # H(8):  Reference ID        ★
+COL_CON_SENDER_RELATION   = 8    # I(9):  Sender Relation     ★（粒度関係）
+COL_CON_RECEIVER_RELATION = 9    # J(10): Receiver Relation   ★（粒度関係）
+COL_CON_TAXON             = 10   # K(11): Taxon
+COL_CON_MEASUREMENT       = 11   # L(12): Measurement method
+COL_CON_POINTERS_LIT      = 12   # M(13): Pointers on literature
+COL_CON_POINTERS_FIG      = 13   # N(14): Pointers on figure
+COL_CON_CONTRIBUTOR       = 30   # AE(31): Contributor        ★
+COL_CON_PROJECT_ID        = 31   # AF(32): Project ID         ★
+
+# Comments列は付録Eの一覧に記載がなく、列位置が未確定。
+# 実行時にヘッダー行から "comment" を含む列を探して解決し、
+# 見つからない場合は下記の暫定値を用いる（要確認事項）。
+COL_CON_COMMENTS_FALLBACK = 14   # O(15): 暫定。付録E確定後に修正すること
+
+# Relation記号（オントロジー 4.2.3・粒度関係）
+#   =  exactMatch : Circuit ID = 文献記載回路
+#   <  isPartOf   : Circuit ID ⊂ 文献記載（文献が粗い）
+#   >  hasPart    : Circuit ID ⊃ 文献記載（文献が細かい）
+# スプレッドシートでは先頭にアポストロフィを付けて "'=" と入力されるため、
+# 正規化時に先頭のアポストロフィを除去する。
+VALID_RELATION_SYMBOLS = {"=", "<", ">"}
+
 CAPABILITY_MECHANISM_DELIMITER = "<<mechanism to realize the capability>>"
 
 # Node IDプレフィックスからnode_roleへのマッピング（オントロジー文書 5.1節）
 NODE_ROLE_MAP = {
     "R.": "Requirement",
     "C.": "Capability",
-    "U.": "Unit",
+    "U.": "Uniform",     # v3.1: Unit から修正（オントロジー 5.1.1節）
     "A.": "Assembly",
 }
 
@@ -188,8 +236,9 @@ class ProjectData:
     """プロジェクトメタデータ"""
     project_id: str
     roi_circuit_id: str
-    tlf_description: str
+    tlf_description: Optional[str]      # project_kind='bif' では None を許容
     contributor: str
+    project_kind: str = "bra"           # bra / bif
     roi_label: Optional[str] = None
     tlf_label: Optional[str] = None
     contributors: Optional[str] = None
@@ -237,6 +286,38 @@ class LocalCircuitData:
     modulation_type: Optional[str] = None
     sub_circuit_ids: Optional[list] = None
     contributor: Optional[str] = None
+    # v3.1 追加
+    circuit_kind: str = "local"                  # local / bif
+    region: Optional[str] = None                 # 所属領野（例: A8m_L）
+    layer: Optional[str] = None                  # 層プレフィックス（例: L3, L5IT）
+    approval_status: str = "unverified"          # approved / provisional / unverified
+    approval_source: Optional[str] = None        # 認可の根拠となったBIFプロジェクトID（版数込み）
+    verified_at: Optional[str] = None
+
+
+@dataclass
+class ConnectionData:
+    """Connection定義（Connectionsシート由来）。Circuit間の神経投射。
+
+    sender_relation / receiver_relation は投射の向きではなく、
+    Circuit ID と文献記載の回路名との粒度関係（オントロジー 4.2.3）。
+    投射の向き（Feedforward / Feedback）は comments に自由記述される。
+    """
+    sender_circuit_id: str
+    receiver_circuit_id: str
+    reference_id: Optional[str] = None
+    sender_relation: Optional[str] = None
+    receiver_relation: Optional[str] = None
+    taxon: Optional[str] = None
+    measurement_method: Optional[str] = None
+    pointers_on_literature: Optional[str] = None
+    pointers_on_figure: Optional[str] = None
+    comments: Optional[str] = None
+    derived_flow: Optional[str] = None           # commentsから導出（Feedforward/Feedback）
+    contributor: Optional[str] = None
+    approval_status: str = "unverified"
+    approval_source: Optional[str] = None
+    verified_at: Optional[str] = None
 
 
 @dataclass
@@ -257,7 +338,8 @@ class ProjectBundle:
     nodes: list = field(default_factory=list)            # BRANode[]
     edges: list = field(default_factory=list)            # BRAEdge[]
     bif_circuit_ids: list = field(default_factory=list)  # MAPS_TO_BIF先のCircuitID群
-    local_circuits: list = field(default_factory=list)   # LocalCircuitData[]
+    local_circuits: list = field(default_factory=list)   # LocalCircuitData[]（local/bif両方）
+    connections: list = field(default_factory=list)      # ConnectionData[]
     literatures: list = field(default_factory=list)      # LiteratureData[]
 
 
@@ -282,7 +364,7 @@ class ProjectMeta:
 # =============================================================================
 
 def load_project_data(source: str, project_id: str, roi_circuit_id: str,
-                      tlf_description: str, contributor: str, **kwargs) -> ProjectBundle:
+                      tlf_description: Optional[str], contributor: str, **kwargs) -> ProjectBundle:
     """入力ソースに応じてProjectBundleを返す"""
     if source.startswith("https://docs.google.com") or source.startswith("sheets:"):
         return load_from_sheets(source, project_id)
@@ -292,10 +374,12 @@ def load_project_data(source: str, project_id: str, roi_circuit_id: str,
 
 
 def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
-                      tlf_description: str, contributor: str,
+                      tlf_description: Optional[str], contributor: str,
                       roi_label: str = None, tlf_label: str = None,
                       cobrac_generated: bool = False,
-                      cultivate_source: str = None) -> ProjectBundle:
+                      cultivate_source: str = None,
+                      project_kind: str = "bra",
+                      id_format: str = "none") -> ProjectBundle:
     """
     5枚のCSVファイルからProjectBundleを読み込む。
 
@@ -303,7 +387,7 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
         {dirpath}/{project_id}_project.csv      ← Projectシート（メタ情報）
         {dirpath}/{project_id}_references.csv
         {dirpath}/{project_id}_circuits.csv
-        {dirpath}/{project_id}_connections.csv  （現バージョンでは使用しない）
+        {dirpath}/{project_id}_connections.csv  （v3.1で取り込み対応）
         {dirpath}/{project_id}_frg.csv
 
     Projectシートに記載された Review End Line（シート別の絶対行番号、ヘッダー込み）に従って
@@ -317,6 +401,7 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
         roi_circuit_id=roi_circuit_id,
         tlf_description=tlf_description,
         contributor=contributor,
+        project_kind=project_kind,
         roi_label=roi_label,
         tlf_label=tlf_label,
         source_file=dirpath,
@@ -327,6 +412,7 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     meta_path = os.path.join(dirpath, f"{project_id}_project.csv")
     ref_path  = os.path.join(dirpath, f"{project_id}_references.csv")
     cir_path  = os.path.join(dirpath, f"{project_id}_circuits.csv")
+    con_path  = os.path.join(dirpath, f"{project_id}_connections.csv")
     frg_path  = os.path.join(dirpath, f"{project_id}_frg.csv")
 
     meta = _load_project_meta_csv(meta_path) if os.path.exists(meta_path) else ProjectMeta()
@@ -336,7 +422,12 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     literatures    = _load_references_csv(ref_path, contributor,
                                           meta.references_review_endline) if os.path.exists(ref_path) else []
     local_circuits = _load_circuits_csv(cir_path, project_id,
-                                        meta.circuits_review_endline)    if os.path.exists(cir_path) else []
+                                        meta.circuits_review_endline,
+                                        id_format)                       if os.path.exists(cir_path) else []
+    connections    = _load_connections_csv(con_path, contributor,
+                                           meta.connections_review_endline) if os.path.exists(con_path) else []
+    if not os.path.exists(con_path):
+        logger.warning(f"Connectionsシートが見つかりません: {con_path}")
     nodes, edges, bif_circuit_ids = _load_frg_csv(frg_path, project_id,
                                                   meta.frg_review_endline)
 
@@ -346,12 +437,14 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     logger.info(
         f"読み込み完了: project_id={project_id}, "
         f"nodes={len(nodes)}, edges={len(edges)}, "
-        f"local_circuits={len(local_circuits)}, literatures={len(literatures)}"
+        f"circuits={len(local_circuits)}, connections={len(connections)}, "
+        f"literatures={len(literatures)}"
     )
     return ProjectBundle(
         project=project, nodes=nodes, edges=edges,
         bif_circuit_ids=bif_circuit_ids,
-        local_circuits=local_circuits, literatures=literatures,
+        local_circuits=local_circuits, connections=connections,
+        literatures=literatures,
     )
 
 
@@ -534,7 +627,26 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
     return literatures
 
 
-def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[int] = None) -> list:
+def _split_region_layer(circuit_id: str, id_format: str) -> tuple:
+    """Circuit IDから (region, layer) を導出する。
+
+    id_format:
+      "layer_first" : "<層>.<領野>" 形式（例: L3.A8m_L → region=A8m_L, layer=L3）
+      "none"        : 導出しない（region=circuit_id, layer=None）
+
+    層プレフィックスは将来変更されうる（L5 → L5IT 等）ため、
+    値の集合や書式を一切仮定せず、最初のドットで分割するだけにとどめる。
+    また Circuit ID のドットは体系によって意味が異なる（例: Cx.L2IT は
+    "<名前空間>.<層>" 順）ため、導出は id_format の明示指定時のみ行う。
+    """
+    if id_format != "layer_first" or "." not in circuit_id:
+        return circuit_id, None
+    layer, _, region = circuit_id.partition(".")
+    return (region or circuit_id), (layer or None)
+
+
+def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[int] = None,
+                       id_format: str = "none") -> list:
     """
     Circuitsシートを読み込みLocalCircuitDataのリストを返す。
     v3.0: 全回路を候補として読み込む（Local/BIFの振り分けは実在照合 classify_circuits で後段決定）。
@@ -571,9 +683,13 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
                 logger.warning(f"graph_orderを数値変換できません（'{graph_order_str}'）: {circuit_id}。Noneとして扱います")
                 graph_order = None
 
+            region, layer = _split_region_layer(circuit_id, id_format)
+
             local_circuits.append(LocalCircuitData(
                 circuit_id=circuit_id,
                 source_of_id=source_of_id,
+                region=region,
+                layer=layer,
                 names=_safe_get(row, COL_CIR_NAMES) or None,
                 graph_order=graph_order,
                 is_uniform=is_uniform,
@@ -587,6 +703,93 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
     else:
         logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件")
     return local_circuits
+
+
+def _normalize_relation(raw: str) -> Optional[str]:
+    """Relation記号を正規化する。スプレッドシート由来の先頭アポストロフィを除去する。"""
+    s = (raw or "").strip().lstrip("'")
+    return s or None
+
+
+def _derive_flow(comments: str) -> Optional[str]:
+    """Comments列の自由記述から投射の向きを導出する。
+
+    Feedforward / Feedback はオントロジー 4.2.2 の属性に含まれず、
+    BIFのComments列に自由記述される運用のため、導出値であることを明示して
+    別プロパティに保持する（原文は comments にそのまま残す）。
+    """
+    s = (comments or "").strip().lower()
+    if not s:
+        return None
+    if "feedforward" in s:
+        return "Feedforward"
+    if "feedback" in s:
+        return "Feedback"
+    return None
+
+
+def _resolve_comments_column(header: list) -> int:
+    """ヘッダー行からComments列の位置を解決する。
+
+    付録EのConnectionsシート列一覧にComments列の記載がないため、
+    ヘッダー名から探す。見つからない場合は暫定値を返す（要確認事項）。
+    """
+    for i, name in enumerate(header or []):
+        if "comment" in (name or "").strip().lower():
+            return i
+    logger.warning(
+        f"ConnectionsシートのComments列をヘッダーから特定できません。"
+        f"暫定値 index={COL_CON_COMMENTS_FALLBACK} を使用します（付録E確定後に要修正）"
+    )
+    return COL_CON_COMMENTS_FALLBACK
+
+
+def _load_connections_csv(filepath: str, contributor: str,
+                          review_endline: Optional[int] = None) -> list:
+    """Connectionsシートを読み込みConnectionDataのリストを返す。
+
+    列マッピング（付録E）:
+      A(1):  Sender Circuit ID   ★
+      D(4):  Receiver Circuit ID ★
+      H(8):  Reference ID        ★
+      I(9):  Sender Relation     ★（粒度関係。投射の向きではない）
+      J(10): Receiver Relation   ★（同上）
+      K(11): Taxon / L(12): Measurement method
+      M(13): Pointers on literature / N(14): Pointers on figure
+      AE(31): Contributor        ★
+      Comments列は列位置未確定のためヘッダー名から解決する。
+    """
+    max_data_rows = (review_endline - 1) if review_endline else None
+    connections = []
+    with open(filepath, encoding="utf-8") as f:
+        reader = csv.reader(f)
+        header = next(reader, None)
+        col_comments = _resolve_comments_column(header)
+        for i, row in enumerate(reader):
+            if max_data_rows is not None and i >= max_data_rows:
+                break
+            sender   = _safe_get(row, COL_CON_SENDER).strip()
+            receiver = _safe_get(row, COL_CON_RECEIVER).strip()
+            if not sender or not receiver:
+                continue
+            comments = _safe_get(row, col_comments) or None
+            connections.append(ConnectionData(
+                sender_circuit_id=sender,
+                receiver_circuit_id=receiver,
+                reference_id=_safe_get(row, COL_CON_REFERENCE_ID) or None,
+                sender_relation=_normalize_relation(_safe_get(row, COL_CON_SENDER_RELATION)),
+                receiver_relation=_normalize_relation(_safe_get(row, COL_CON_RECEIVER_RELATION)),
+                taxon=_safe_get(row, COL_CON_TAXON) or None,
+                measurement_method=_safe_get(row, COL_CON_MEASUREMENT) or None,
+                pointers_on_literature=_safe_get(row, COL_CON_POINTERS_LIT) or None,
+                pointers_on_figure=_safe_get(row, COL_CON_POINTERS_FIG) or None,
+                comments=comments,
+                derived_flow=_derive_flow(comments),
+                contributor=_safe_get(row, COL_CON_CONTRIBUTOR) or contributor,
+            ))
+    logger.info(f"Connectionsシート: {len(connections)}件"
+                + (f" (Review End Line={review_endline})" if review_endline else ""))
+    return connections
 
 
 def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] = None) -> tuple:
@@ -652,14 +855,21 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
                 ))
 
             # MAPS_TO_BIFエッジ（AE列: Circuit ID・U.ノードのみ）
+            # オントロジー 7.3: bra:UniformNode のみが refersToCircuit を持つ（cardinality 1）。
+            # 非U.ノードでのCircuit ID指定はエラー421相当。
             circuit_id = _safe_get(row, COL_FRG_CIRCUIT_ID, "")
-            if circuit_id and node_role == "Unit":
+            if circuit_id and node_role == "Uniform":
                 bif_circuit_ids_set.add(circuit_id)
                 edges.append(BRAEdge(
                     edge_type="MAPS_TO_BIF",
                     from_node_id=node_id,
                     to_node_id=circuit_id,
                 ))
+            elif circuit_id:
+                logger.warning(
+                    f"ノード {node_id}（{node_role}）にCircuit IDが指定されていますが、"
+                    "Circuit参照はU.（Uniform）ノードのみです（エラー421相当）。無視します"
+                )
 
             # PROJECTS_TOエッジ（AF列: Projected Circuits）
             projected_str = _safe_get(row, COL_FRG_PROJECTED, "")
@@ -726,9 +936,11 @@ def load_from_sheets(source: str, project_id: str) -> ProjectBundle:
 # 2. バリデーション
 # =============================================================================
 
-VALID_NODE_ROLES   = {"Requirement", "Capability", "Unit", "Assembly"}
-VALID_EDGE_TYPES   = {"SUBNODE", "PROJECTS_TO", "MAPS_TO_BIF", "MAPS_TO_LOCAL"}
-VALID_SOURCE_OF_ID = {"makeshift", "collection", "reference"}
+VALID_NODE_ROLES   = {"Requirement", "Capability", "Uniform", "Assembly"}
+VALID_EDGE_TYPES   = {"SUBNODE", "PROJECTS_TO", "MAPS_TO_BIF", "MAPS_TO_LOCAL", "PROJECTS"}
+# v3.1: BIF由来Circuitはオントロジー由来のIDを持つため値域を拡張
+VALID_SOURCE_OF_ID = {"makeshift", "collection", "reference",
+                      "dhba", "mba", "uberon", "bna"}
 VALID_CULTIVATE    = {"HARVEST", "GRAFT", None}
 # v3.0: 外部オントロジー（この由来はWholeBIFに載る前提＝BIF側）。分類には使わず整合性警告に使用。
 ONTOLOGY_SOURCES   = {"dhba", "mba", "uberon", "bna"}
@@ -743,8 +955,11 @@ def validate(bundle: ProjectBundle) -> None:
         errors.append("project_idが空です")
     if not p.roi_circuit_id:
         errors.append("roi_circuit_idが空です")
-    if not p.tlf_description:
-        errors.append("tlf_descriptionが空です")
+    if p.project_kind not in ("bra", "bif"):
+        errors.append(f"project_kindが不正: {p.project_kind}")
+    # BIFのみを登録するプロジェクトはTLFを持たない（BRA駆動開発が認める形式）
+    if p.project_kind == "bra" and not p.tlf_description:
+        errors.append("tlf_descriptionが空です（project_kind='bra'では必須）")
     if not p.contributor:
         errors.append("contributorが空です")
     if p.cultivate_source not in VALID_CULTIVATE:
@@ -771,6 +986,36 @@ def validate(bundle: ProjectBundle) -> None:
     for i, lc in enumerate(bundle.local_circuits):
         if lc.source_of_id not in VALID_SOURCE_OF_ID:
             errors.append(f"local_circuits[{i}]: source_of_idが不正: {lc.source_of_id}")
+        if lc.circuit_kind not in ("local", "bif"):
+            errors.append(f"local_circuits[{i}]: circuit_kindが不正: {lc.circuit_kind}")
+        if not lc.is_uniform and not lc.sub_circuit_ids:
+            # オントロジー 4.1.2: Collection CircuitはSub-Circuitsで構成要素を定義する
+            logger.warning(f"Circuit {lc.circuit_id}: 非UniformだがSub-Circuits未記載（エラー128相当）")
+
+    # Connection検証。Senderは必ずUniform Circuitでなければならない（オントロジー 4.1.2 / エラー205）
+    uniform_map = {lc.circuit_id: lc.is_uniform for lc in bundle.local_circuits}
+    for i, cn in enumerate(bundle.connections):
+        if not cn.sender_circuit_id:
+            errors.append(f"connections[{i}]: Sender Circuit IDが空です（エラー201相当）")
+        if not cn.receiver_circuit_id:
+            errors.append(f"connections[{i}]: Receiver Circuit IDが空です（エラー219相当）")
+        if uniform_map.get(cn.sender_circuit_id) is False:
+            errors.append(
+                f"connections[{i}]: Senderが非Uniform Circuitです（エラー205相当）: "
+                f"{cn.sender_circuit_id}。Collection Circuitは投射の起点になれません"
+            )
+        elif cn.sender_circuit_id not in uniform_map:
+            logger.warning(
+                f"connections[{i}]: Sender {cn.sender_circuit_id} が"
+                "Circuitsシートに未定義のためUniform判定を省略します"
+            )
+        for label, rel in (("Sender", cn.sender_relation), ("Receiver", cn.receiver_relation)):
+            if rel is None:
+                logger.warning(f"connections[{i}]: {label} Relation未記載（必須項目）")
+            elif rel not in VALID_RELATION_SYMBOLS:
+                errors.append(f"connections[{i}]: {label} Relationが不正: {rel}")
+        if not cn.reference_id:
+            logger.warning(f"connections[{i}]: Reference ID未記載（エラー252相当）")
 
     if errors:
         raise ValueError("バリデーションエラー:\n" + "\n".join(f"  - {e}" for e in errors))
@@ -778,54 +1023,84 @@ def validate(bundle: ProjectBundle) -> None:
     logger.info(
         f"バリデーション通過: "
         f"{len(bundle.nodes)}ノード, {len(bundle.edges)}エッジ, "
-        f"{len(bundle.local_circuits)}LocalCircuit, {len(bundle.literatures)}文献"
+        f"{len(bundle.local_circuits)}Circuit, {len(bundle.connections)}Connection, "
+        f"{len(bundle.literatures)}文献"
     )
 
 
 # =============================================================================
-# 2.5 WholeBIF-RDB 照合（BIFCircuit ID の実在確認）
+# 2.5 認可照合（承認済みBIFプロジェクト由来Circuitの実在確認）
 # =============================================================================
 
-def _normalize_local_source(raw: str) -> str:
-    """LocalCircuitの source_of_id を bradb_local_circuits の enum(makeshift/collection/reference)へ正規化する。
+def _normalize_source_of_id(raw: str) -> str:
+    """source_of_id を bradb_local_circuits の値域へ正規化する。
 
     実データの「Source of ID」列は文献引用（例: [Amit, 1994]）を持つことがあり、
     これは §4.1.3 の [Reference ID]（文献ベース定義）カテゴリに対応するため 'reference' とする。
+
+    v3.1: オントロジー由来（dhba/mba/uberon/bna）を値域に含め、そのまま保持する。
+    BIF由来Circuitは本来オントロジー由来のIDを持つため、makeshiftへ潰すと出所が失われる。
     """
     s = (raw or "").strip()
     if re.match(r"^\[.*\]$", s):            # 文献引用 [...] → reference
         return "reference"
     low = s.lower()
-    if low in ("makeshift", "collection", "reference"):
+    if low in VALID_SOURCE_OF_ID:
         return low
     # 由来不明・空・オントロジー由来（Local化は本来異常）→ 暫定的定義として makeshift
     return "makeshift"
 
 
-def classify_circuits(bundle: ProjectBundle, wb_config: dict) -> None:
-    """v3.0: WholeBIF-RDBへの実在照合により、回路をBIF/Localに分類する（分類判定器・必須）。
+def _register_as_bif_master(bundle: ProjectBundle) -> None:
+    """project_kind='bif' のとき、Circuitsシートの全回路をBIF正本として登録する。
 
-    判定軸（田和辻さんの確認により確定）:
-      - Circuit ID が WholeBIF-RDB の circuits に実在する → BIFCircuit（ID参照）
-      - 実在しない（作りかけ・審査前など）             → LocalCircuit（本体に実体格納）
+    照合は行わない。このプロジェクト自身がBIFの正本を定義するためで、
+    認可の根拠として approval_source に自身の project_id（版数込み）を記録する。
+    """
+    p = bundle.project
+    now = datetime.now().isoformat()
+    for lc in bundle.local_circuits:
+        lc.circuit_kind    = "bif"
+        lc.approval_status = "approved"
+        lc.approval_source = p.project_id
+        lc.verified_at     = now
+        lc.source_of_id    = _normalize_source_of_id(lc.source_of_id)
+        if lc.contributor is None:
+            lc.contributor = p.contributor
+    for cn in bundle.connections:
+        cn.approval_status = "approved"
+        cn.approval_source = p.project_id
+        cn.verified_at     = now
+    bundle.bif_circuit_ids = []
+    logger.info(
+        f"BIF正本として登録します: Circuit={len(bundle.local_circuits)}件, "
+        f"Connection={len(bundle.connections)}件, approval_source={p.project_id}"
+    )
+
+
+def classify_circuits(bundle: ProjectBundle, db_config: dict) -> None:
+    """v3.1: 承認済みBIFプロジェクト由来のCircuitと照合し、回路をBIF/Localに分類する。
+
+    判定軸（田和辻さんの確認により確定・v3.0から変更なし）:
+      - Circuit ID がBIFの正本に実在する → BIFCircuit（ID参照）
+      - 実在しない（作りかけ・審査前など） → LocalCircuit（本体に実体格納）
     Source of ID は分類には使わない（メタ情報。整合性警告にのみ ONTOLOGY_SOURCES を使用）。
 
-    必須化（v2.6からの破壊的変更）:
-      - wb_config が不完全、または接続・クエリに失敗した場合はエラーで停止する
-        （任意スキップ・WARNING継続は廃止）。
-      - BRA-DBのトランザクションとは独立した別接続・読み取り専用。
+    v3.1での変更:
+      照合先を WholeBIF-RDB（外部DB）から BRA-DB 自身へ移した。BIFの正本は
+      「BIFのみを登録するプロジェクト」としてBRA-DBに取り込まれるため、
+      照合は bradb_local_circuits の circuit_kind='bif' かつ
+      approval_status='approved' な行に対して行えばよく、外部接続が不要になる。
+      これに伴い --wb_* は廃止した。
 
     本関数は bundle を破壊的に更新する:
       - bundle.bif_circuit_ids : BIFCircuit頂点を作る対象（実在かつFRG参照された回路）
       - bundle.local_circuits  : LocalCircuit頂点/行を作る対象（実在しない回路。source正規化済み）
       - bundle.edges           : MAPS_TO_BIF のうち Local に該当するものを MAPS_TO_LOCAL へ付け替え
     """
-    required_keys = ("host", "dbname", "user", "password")
-    if not all(wb_config.get(k) for k in required_keys):
-        raise ValueError(
-            "WholeBIF-RDB接続情報が不足しています。v3.0では実在照合が必須です。"
-            "--wb_host / --wb_dbname / --wb_user / --wb_password を指定してください。"
-        )
+    if bundle.project.project_kind == "bif":
+        _register_as_bif_master(bundle)
+        return
 
     # FRGのU.ノードが参照する回路（暫定的にMAPS_TO_BIFとして読み込まれている）
     referenced_ids = set(bundle.bif_circuit_ids)
@@ -840,24 +1115,36 @@ def classify_circuits(bundle: ProjectBundle, wb_config: dict) -> None:
         return
 
     logger.info(
-        f"WholeBIF-RDBに実在照合します: {len(all_ids)}件 "
-        f"→ {wb_config['host']}/{wb_config['dbname']}"
+        f"承認済みBIF Circuitに照合します: {len(all_ids)}件 "
+        f"→ {db_config['host']}/{db_config['dbname']}"
     )
     try:
-        wb_conn = psycopg2.connect(**wb_config)
+        wb_conn = psycopg2.connect(**db_config)
     except Exception as e:
-        raise RuntimeError(f"WholeBIF-RDB接続に失敗しました（v3.0では必須）: {e}") from e
+        raise RuntimeError(f"BRA-DB接続に失敗しました（認可照合のため必須）: {e}") from e
     try:
         with wb_conn.cursor() as cur:
             cur.execute(
-                "SELECT circuit_id FROM circuits WHERE circuit_id = ANY(%s)",
+                """
+                SELECT circuit_id FROM bradb_local_circuits
+                WHERE circuit_id = ANY(%s)
+                  AND circuit_kind = 'bif'
+                  AND approval_status = 'approved'
+                """,
                 (list(all_ids),)
             )
             present = {row[0] for row in cur.fetchall()}
     except Exception as e:
-        raise RuntimeError(f"WholeBIF-RDB照合クエリでエラー（v3.0では必須）: {e}") from e
+        raise RuntimeError(f"認可照合クエリでエラー: {e}") from e
     finally:
         wb_conn.close()
+
+    if not present:
+        logger.warning(
+            "承認済みBIF Circuitが1件も見つかりませんでした。"
+            "BIFプロジェクトが未取り込みの可能性があります"
+            "（全回路がLocalCircuitとして登録されます）"
+        )
 
     bif_ids   = all_ids & present          # 実在 → BIF
     local_ids = all_ids - present          # 不在 → Local
@@ -873,10 +1160,12 @@ def classify_circuits(bundle: ProjectBundle, wb_config: dict) -> None:
             raw_src = lc.source_of_id
             if (raw_src or "").strip().lower() in ONTOLOGY_SOURCES:
                 logger.warning(
-                    f"回路 {cid} はオントロジー由来({raw_src})だがWholeBIFに不在。"
+                    f"回路 {cid} はオントロジー由来({raw_src})だが承認済みBIFに不在。"
                     "本来BIFのはずで要確認（暫定Localとして格納）。"
                 )
-            lc.source_of_id = _normalize_local_source(raw_src)
+            lc.source_of_id    = _normalize_source_of_id(raw_src)
+            lc.circuit_kind    = "local"
+            lc.approval_status = "unverified"
             if lc.contributor is None:
                 lc.contributor = bundle.project.contributor
             local_list.append(lc)
@@ -910,16 +1199,16 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
 
     cur.execute("""
         INSERT INTO bradb_projects (
-            project_id, roi_circuit_id, roi_label,
+            project_id, project_kind, roi_circuit_id, roi_label,
             tlf_description, tlf_label,
             contributor, contributors, description,
             root_node_id, source_file,
             cobrac_generated, cultivate_source,
             import_status, version
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'imported', 1)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'imported', 1)
         RETURNING project_key
     """, (
-        p.project_id, p.roi_circuit_id, p.roi_label,
+        p.project_id, p.project_kind, p.roi_circuit_id, p.roi_label,
         p.tlf_description, p.tlf_label,
         p.contributor, p.contributors, p.description,
         p.root_node_id, p.source_file,
@@ -928,20 +1217,33 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
     project_key = cur.fetchone()["project_key"]
     logger.info(f"bradb_projects INSERT完了: project_key={project_key}")
 
+    inserted_circuits = 0
     for lc in bundle.local_circuits:
         sub_json = json.dumps(lc.sub_circuit_ids, ensure_ascii=False) if lc.sub_circuit_ids else None
         cur.execute("""
             INSERT INTO bradb_local_circuits (
-                circuit_id, source_of_id, names, graph_order,
-                is_uniform, transmitter, modulation_type, sub_circuit_ids, contributor
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                circuit_id, circuit_kind, source_of_id, names, graph_order,
+                is_uniform, transmitter, modulation_type, sub_circuit_ids, contributor,
+                region, layer, approval_status, approval_source, verified_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (circuit_id) DO NOTHING
+            RETURNING local_circuit_key
         """, (
-            lc.circuit_id, lc.source_of_id, lc.names, lc.graph_order,
+            lc.circuit_id, lc.circuit_kind, lc.source_of_id, lc.names, lc.graph_order,
             lc.is_uniform, lc.transmitter, lc.modulation_type,
             sub_json, lc.contributor or p.contributor,
+            lc.region, lc.layer, lc.approval_status, lc.approval_source, lc.verified_at,
         ))
-    logger.info(f"bradb_local_circuits INSERT完了: {len(bundle.local_circuits)}件")
+        if cur.fetchone() is not None:
+            inserted_circuits += 1
+    skipped = len(bundle.local_circuits) - inserted_circuits
+    logger.info(f"bradb_local_circuits INSERT完了: {inserted_circuits}件"
+                + (f"（既存のためスキップ {skipped}件）" if skipped else ""))
+    if skipped:
+        logger.warning(
+            f"既存のcircuit_idが{skipped}件ありINSERTをスキップしました。"
+            "BIF正本の差し替えには別途UPDATE経路が必要です（v3.1では未対応）"
+        )
 
     for lit in bundle.literatures:
         cur.execute("""
@@ -1065,25 +1367,35 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
         # SET は作成時・一致時の双方で実行されるため、同一 circuit_id の再取り込み時は
         # 最新値で更新される挙動になる（インポート文脈では許容）。
         key   = _cypher_value(lc.circuit_id)
+        # v3.1: ラベルを circuit_kind で切り替える。BIF正本のCircuitはBIFCircuitとして
+        # 実体（属性つき）で登録する。従来はIDのみの参照ノードだった。
+        label = "BIFCircuit" if lc.circuit_kind == "bif" else "LocalCircuit"
+        # v3.1: names / region / layer を追加。可視化がグラフ層だけで完結するようにする。
         sets  = ", ".join([
+            f"lc.names = {_cypher_value(lc.names)}",
+            f"lc.region = {_cypher_value(lc.region)}",
+            f"lc.layer = {_cypher_value(lc.layer)}",
+            f"lc.circuit_kind = {_cypher_value(lc.circuit_kind)}",
             f"lc.source_of_id = {_cypher_value(lc.source_of_id)}",
             f"lc.is_uniform = {_cypher_value(lc.is_uniform)}",
             f"lc.transmitter = {_cypher_value(lc.transmitter)}",
+            f"lc.approval_status = {_cypher_value(lc.approval_status)}",
+            f"lc.approval_source = {_cypher_value(lc.approval_source)}",
         ])
         cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
-                MERGE (lc:LocalCircuit {{circuit_id: {key}}})
+                MERGE (lc:{label} {{circuit_id: {key}}})
                 RETURN lc
             $$) AS (lc agtype)
         """)
         cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
-                MATCH (lc:LocalCircuit {{circuit_id: {key}}})
+                MATCH (lc:{label} {{circuit_id: {key}}})
                 SET {sets}
                 RETURN lc
             $$) AS (lc agtype)
         """)
-    logger.info(f"LocalCircuit {len(bundle.local_circuits)}件 MERGE完了")
+    logger.info(f"Circuit {len(bundle.local_circuits)}件 MERGE完了")
 
     for circuit_id in bundle.bif_circuit_ids:
         key = _cypher_value(circuit_id)
@@ -1093,6 +1405,32 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
             $$) AS (b agtype)
         """)
     logger.info(f"BIFCircuit {len(bundle.bif_circuit_ids)}件 MERGE完了")
+
+    # v3.1: Connectionsシート由来の投射を PROJECTS エッジとして書き込む。
+    # Circuit → Circuit の関係であり、FRGの PROJECTS_TO（BRANode間）とは別種。
+    for cn in bundle.connections:
+        s_key = _cypher_value(cn.sender_circuit_id)
+        r_key = _cypher_value(cn.receiver_circuit_id)
+        props = _cypher_props({
+            "sender_relation":    cn.sender_relation,
+            "receiver_relation":  cn.receiver_relation,
+            "reference_id":       cn.reference_id,
+            "taxon":              cn.taxon,
+            "measurement_method": cn.measurement_method,
+            "comments":           cn.comments,
+            "derived_flow":       cn.derived_flow,
+            "approval_status":    cn.approval_status,
+            "approval_source":    cn.approval_source,
+            "created_at":         now,
+        })
+        cur.execute(f"""
+            SELECT * FROM cypher('bradb_graph', $$
+                MATCH (s {{circuit_id: {s_key}}}), (r {{circuit_id: {r_key}}})
+                CREATE (s)-[e:PROJECTS {props}]->(r)
+                RETURN e
+            $$) AS (e agtype)
+        """)
+    logger.info(f"PROJECTS（Connection） {len(bundle.connections)}件 INSERT完了")
 
     for edge in bundle.edges:
         _write_edge(cur, edge)
@@ -1184,7 +1522,8 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
         ) VALUES (%s, 'manual', %s, %s, %s, 0, %s)
     """, (
         project_key, bundle.project.contributor, source_path, records_inserted,
-        f"Imported via import_bra_project.py v2.6 at {datetime.now().isoformat()}"
+        f"Imported via import_bra_project.py v3.1 "
+        f"(project_kind={bundle.project.project_kind}) at {datetime.now().isoformat()}"
     ))
     logger.info("import_log記録完了")
 
@@ -1193,8 +1532,11 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
 # 7. 整合性チェック
 # =============================================================================
 
-def check_integrity(cur, project_id: str) -> bool:
+def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> bool:
     """SQL層とAGE層の整合性チェック。不整合があればFalseを返す。
+
+    v3.1: BRANodeの件数照合だけでは、BIFのみプロジェクト（FRGが空）で
+    0 == 0 となり素通りしてしまう。CircuitとConnectionの件数照合を追加した。
 
     この環境のAGEには3引数版 cypher()（パラメータ渡し）が存在しないため、
     2引数版 cypher() を使い、project_id は Python 側で Cypher リテラルとして埋め込む。
@@ -1224,16 +1566,68 @@ def check_integrity(cur, project_id: str) -> bool:
     sql_count = cur.fetchone()["cnt"]
 
     ok = (age_count == sql_count)
-    if ok:
-        logger.info(
-            f"整合性チェック通過: project_id={project_id} "
-            f"(AGE BRANode={age_count}, SQL history nodes={sql_count})"
-        )
-    else:
+    if not ok:
         logger.error(
-            f"整合性チェック失敗: project_id={project_id} "
-            f"(AGE BRANode={age_count}, SQL history nodes={sql_count})"
+            f"整合性チェック失敗（BRANode）: project_id={project_id} "
+            f"(AGE={age_count}, SQL history={sql_count})"
         )
+    logger.info(f"BRANode照合: AGE={age_count}, SQL history={sql_count}")
+
+    if bundle is None:
+        return ok
+
+    # --- Circuit: SQL層の件数とAGE層の頂点数を突き合わせる ---
+    # approval_source にこのプロジェクトのIDが入った行が対象（BIF正本の場合）。
+    # 通常のBRAプロジェクトでは Local 側が対象になるため、bundle の件数を期待値とする。
+    expected_circuits = len(bundle.local_circuits)
+    if expected_circuits:
+        ids_literal = ", ".join(_cypher_value(lc.circuit_id) for lc in bundle.local_circuits)
+        cur.execute(f"""
+            SELECT cnt::text::int AS cnt
+            FROM cypher('bradb_graph', $$
+                MATCH (c) WHERE c.circuit_id IN [{ids_literal}]
+                RETURN count(c)
+            $$) AS (cnt agtype)
+        """)
+        age_circuits = cur.fetchone()["cnt"]
+        cur.execute("""
+            SELECT COUNT(*) AS cnt FROM bradb_local_circuits
+            WHERE circuit_id = ANY(%s)
+        """, ([lc.circuit_id for lc in bundle.local_circuits],))
+        sql_circuits = cur.fetchone()["cnt"]
+        logger.info(
+            f"Circuit照合: 期待={expected_circuits}, AGE={age_circuits}, SQL={sql_circuits}"
+        )
+        if age_circuits < expected_circuits or sql_circuits < expected_circuits:
+            logger.error(
+                f"整合性チェック失敗（Circuit）: 期待={expected_circuits}, "
+                f"AGE={age_circuits}, SQL={sql_circuits}"
+            )
+            ok = False
+
+    # --- Connection: AGE層の PROJECTS エッジ数を突き合わせる ---
+    expected_conn = len(bundle.connections)
+    if expected_conn:
+        src_literal = _cypher_value(bundle.project.project_id)
+        cur.execute(f"""
+            SELECT cnt::text::int AS cnt
+            FROM cypher('bradb_graph', $$
+                MATCH ()-[e:PROJECTS]->()
+                WHERE e.approval_source = {src_literal}
+                RETURN count(e)
+            $$) AS (cnt agtype)
+        """)
+        age_conn = cur.fetchone()["cnt"]
+        logger.info(f"Connection照合: 期待={expected_conn}, AGE PROJECTS={age_conn}")
+        if age_conn != expected_conn:
+            logger.error(
+                f"整合性チェック失敗（Connection）: 期待={expected_conn}, AGE={age_conn}。"
+                "Sender/ReceiverのCircuit頂点が未作成だとエッジが作られません"
+            )
+            ok = False
+
+    if ok:
+        logger.info(f"整合性チェック通過: project_id={project_id}")
     return ok
 
 
@@ -1253,16 +1647,11 @@ def import_project(args, db_config: dict) -> None:
         tlf_label=getattr(args, "tlf_label", None),
         cobrac_generated=getattr(args, "cobrac_generated", False),
         cultivate_source=getattr(args, "cultivate_source", None),
+        project_kind=getattr(args, "project_kind", "bra"),
+        id_format=getattr(args, "id_format", "none"),
     )
-    # v3.0: WholeBIF-RDB実在照合を必須の分類判定器として実行（接続前・トランザクション外）
-    wb_config = {
-        "host":     getattr(args, "wb_host",     None),
-        "port":     getattr(args, "wb_port",     5432),
-        "dbname":   getattr(args, "wb_dbname",   None),
-        "user":     getattr(args, "wb_user",     None),
-        "password": getattr(args, "wb_password", None),
-    }
-    classify_circuits(bundle, wb_config)   # BIF/Localの分類とMAPS_TO_*の解決を確定
+    # v3.1: 認可照合はBRA-DB自身に対して行う（トランザクション外・読み取り専用の別接続）
+    classify_circuits(bundle, db_config)   # BIF/Localの分類とMAPS_TO_*の解決を確定
     validate(bundle)                        # 分類確定後に検証
 
     conn = psycopg2.connect(**db_config)
@@ -1277,7 +1666,7 @@ def import_project(args, db_config: dict) -> None:
                 write_import_log(cur, bundle, project_key,
                                  source_path=args.dir,
                                  records_inserted=len(bundle.nodes))
-                if not check_integrity(cur, bundle.project.project_id):
+                if not check_integrity(cur, bundle.project.project_id, bundle):
                     raise RuntimeError("整合性チェック失敗のためROLLBACKします")
         logger.info(f"インポート完了: project_id={bundle.project.project_id}")
     except Exception as e:
@@ -1293,22 +1682,30 @@ def import_project(args, db_config: dict) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="BRA-DB インポートスクリプト v3.0",
+        description="BRA-DB インポートスクリプト v3.1",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-使用例（WholeBIF-RDB照合あり）:
+使用例1: BIFのみのプロジェクト（新皮質BIFの正本を登録する）
+  python import_bra_project.py \\
+    --dir ./csv \\
+    --project_kind bif \\
+    --project_id YT26NeocortexBIF \\
+    --roi_circuit_id Neocortex \\
+    --id_format layer_first \\
+    --contributor "Yoshimasa Tawatsuji" \\
+    --host localhost --dbname bradb --user onodera --password xxxxxxxx
+
+使用例2: 通常のBRAプロジェクト（TLF必須・認可済みBIFと照合）
   python import_bra_project.py \\
     --dir ./csv \\
     --project_id YT25ITcAssociativeMemory \\
     --roi_circuit_id ITC \\
     --tlf "連合記憶を実現する" \\
     --contributor "Yoshimasa Tawatsuji" \\
-    --host localhost --port 5432 \\
-    --dbname bradb --user onodera --password xxxxxxxx \\
-    --wb_host <WholeBIF-RDBホスト> --wb_dbname wholebif \\
-    --wb_user <ユーザー名> --wb_password <パスワード>
+    --host localhost --dbname bradb --user onodera --password xxxxxxxx
 
-【v3.0】--wb_*（WholeBIF-RDB接続）は必須です。実在照合で回路をLocal/BIFに分類します。
+【v3.1】--wb_*（WholeBIF-RDB接続）は廃止しました。認可照合はBRA-DB自身に対して行います。
+BIFの正本は project_kind=bif のプロジェクトとしてBRA-DBに取り込んでください。
 各シートの読み取り範囲は {project_id}_project.csv の Review End Line で制御します。
         """
     )
@@ -1316,7 +1713,12 @@ def main():
     parser.add_argument("--dir",             required=True,  help="CSVファイルが格納されたディレクトリ")
     parser.add_argument("--project_id",      required=True,  help="プロジェクトID")
     parser.add_argument("--roi_circuit_id",  required=True,  help="対象脳領域のCircuit ID")
-    parser.add_argument("--tlf",             required=True,  help="TLFの説明")
+    parser.add_argument("--tlf",             default=None,
+                        help="TLFの説明（project_kind=bra では必須、bif では省略可）")
+    parser.add_argument("--project_kind",    default="bra", choices=["bra", "bif"],
+                        help="プロジェクト種別。bif はBIFのみを登録するプロジェクト")
+    parser.add_argument("--id_format",       default="none", choices=["none", "layer_first"],
+                        help="Circuit IDの書式。layer_first は '<層>.<領野>'（例: L3.A8m_L）")
     parser.add_argument("--contributor",     required=True,  help="作成者名")
     parser.add_argument("--roi_label",       default=None,   help="ROIの人間可読ラベル（省略可）")
     parser.add_argument("--tlf_label",       default=None,   help="TLFの短縮ラベル（省略可）")
@@ -1327,20 +1729,11 @@ def main():
     parser.add_argument("--dbname",   default="bradb",      help="BRA-DB DB名（デフォルト: bradb）")
     parser.add_argument("--user",     required=True,        help="BRA-DB ユーザー名")
     parser.add_argument("--password", required=True,        help="BRA-DB パスワード")
-    # WholeBIF-RDB接続（v3.0で必須・回路のLocal/BIF分類に使用）
-    parser.add_argument("--wb_host",     default=None, help="WholeBIF-RDB ホスト（必須）")
-    parser.add_argument("--wb_port",     default=5432, type=int, help="WholeBIF-RDB ポート（デフォルト: 5432）")
-    parser.add_argument("--wb_dbname",   default=None, help="WholeBIF-RDB DB名（必須）")
-    parser.add_argument("--wb_user",     default=None, help="WholeBIF-RDB ユーザー名（必須）")
-    parser.add_argument("--wb_password", default=None, help="WholeBIF-RDB パスワード（必須）")
     args = parser.parse_args()
 
-    # v3.0: WholeBIF-RDB接続は必須（実在照合で回路を分類するため）
-    if not (args.wb_host and args.wb_dbname and args.wb_user and args.wb_password):
-        parser.error(
-            "v3.0では WholeBIF-RDB接続が必須です: "
-            "--wb_host / --wb_dbname / --wb_user / --wb_password を指定してください"
-        )
+    # project_kind='bra' では TLF が必須（BIFのみプロジェクトは持たない）
+    if args.project_kind == "bra" and not args.tlf:
+        parser.error("--project_kind bra では --tlf が必須です")
 
     import_project(args, {
         "host": args.host, "port": args.port,
