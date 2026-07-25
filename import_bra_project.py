@@ -66,6 +66,9 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
   7. Connection の Sender が Uniform Circuit であることを検証（エラーコード205）。
      Collection Circuit は投射の起点になれない（オントロジー 4.1.2）。
   8. write_import_log に記録する版数のハードコード（v2.6）を修正。
+  9. --replace を追加。BIF正本の差し替え（総入れ替え）に対応。Circuit IDが
+     変わりうる（L5→L5IT）ため部分更新ではなく総入れ替えとし、approval_source を
+     削除範囲の決定に用いる。投入データが既存より少ない場合は誤投入を疑って中止する。
 
     v3.0.1 (2026-07-18): AGE非互換の MERGE ... ON CREATE SET を修正（バグ修正）
         - write_to_age() の LocalCircuit 書き込みが AGE 未サポートの
@@ -1532,6 +1535,115 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
 # 7. 整合性チェック
 # =============================================================================
 
+def _existing_project_key(cur, project_id: str):
+    """同じ project_id が既に取り込まれていれば project_key を返す。なければ None。"""
+    cur.execute("SELECT project_key FROM bradb_projects WHERE project_id = %s", (project_id,))
+    row = cur.fetchone()
+    return row["project_key"] if row else None
+
+
+def _count_existing(cur, project_id: str) -> tuple:
+    """このプロジェクト由来として既に格納されているCircuit数・Connection数を返す。"""
+    cur.execute(
+        "SELECT COUNT(*) AS cnt FROM bradb_local_circuits WHERE approval_source = %s",
+        (project_id,)
+    )
+    n_circuits = cur.fetchone()["cnt"]
+    src = _cypher_value(project_id)
+    cur.execute(f"""
+        SELECT cnt::text::int AS cnt
+        FROM cypher('bradb_graph', $$
+            MATCH ()-[e:PROJECTS]->()
+            WHERE e.approval_source = {src}
+            RETURN count(e)
+        $$) AS (cnt agtype)
+    """)
+    n_conn = cur.fetchone()["cnt"]
+    return n_circuits, n_conn
+
+
+def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = False) -> None:
+    """同じ project_id の既存データを削除し、入れ直せる状態にする（--replace）。
+
+    部分更新ではなく総入れ替えにする理由:
+      Circuit ID は変わりうる（L5.A8m_L → L5IT.A8m_L）。部分更新では旧IDの行が
+      孤児として残り、領野Circuitの sub_circuit_ids も旧IDを指したままになる。
+      総入れ替えなら原理的に孤児が生まれない。
+
+    削除範囲は approval_source（= project_id）と project_key で決まるため、
+    他プロジェクトのデータには触れない。通常のBRAプロジェクトのLocalCircuitは
+    approval_source が NULL であり、共有マスタとして残る（削除対象外）。
+
+    安全装置:
+      BIFは加算的に育つ前提のため、投入データが既存より少ない場合は
+      部分エクスポートの誤投入を疑って中止する（--allow_shrink で解除）。
+      Human-on-the-Loopのレビューコメントが残っている場合も中止する。
+    """
+    pid = bundle.project.project_id
+    project_key = _existing_project_key(cur, pid)
+    if project_key is None:
+        logger.info(f"既存データなし（新規取り込み）: project_id={pid}")
+        return
+
+    old_circuits, old_conn = _count_existing(cur, pid)
+    new_circuits, new_conn = len(bundle.local_circuits), len(bundle.connections)
+    logger.info(
+        f"既存データを入れ替えます: project_id={pid} "
+        f"Circuit {old_circuits}→{new_circuits}, Connection {old_conn}→{new_conn}"
+    )
+    if not allow_shrink and (new_circuits < old_circuits or new_conn < old_conn):
+        raise RuntimeError(
+            f"投入データが既存より少ないため中止しました "
+            f"(Circuit {old_circuits}→{new_circuits}, Connection {old_conn}→{new_conn})。"
+            "部分的なエクスポートを誤って投入していないか確認してください。"
+            "意図した縮小であれば --allow_shrink を付けてください"
+        )
+
+    cur.execute(
+        "SELECT COUNT(*) AS cnt FROM bradb_review_comments WHERE project_key = %s",
+        (project_key,)
+    )
+    n_comments = cur.fetchone()["cnt"]
+    if n_comments:
+        raise RuntimeError(
+            f"レビューコメントが{n_comments}件あります。--replace では失われるため中止しました。"
+            "必要な内容を退避し、コメントを削除してから再実行してください"
+        )
+
+    src     = _cypher_value(pid)
+    pid_lit = _cypher_value(pid)
+
+    # --- AGE層 ---
+    cur.execute(f"""
+        SELECT * FROM cypher('bradb_graph', $$
+            MATCH ()-[e:PROJECTS]->()
+            WHERE e.approval_source = {src}
+            DELETE e
+        $$) AS (result agtype)
+    """)
+    for label in ("BIFCircuit", "LocalCircuit"):
+        cur.execute(f"""
+            SELECT * FROM cypher('bradb_graph', $$
+                MATCH (c:{label})
+                WHERE c.approval_source = {src}
+                DETACH DELETE c
+            $$) AS (result agtype)
+        """)
+    cur.execute(f"""
+        SELECT * FROM cypher('bradb_graph', $$
+            MATCH (n:BRANode {{project_id: {pid_lit}}})
+            DETACH DELETE n
+        $$) AS (result agtype)
+    """)
+
+    # --- SQL層（子テーブルから順に）---
+    for table in ("bradb_import_log", "bradb_bra_node_history", "bradb_project_literature"):
+        cur.execute(f"DELETE FROM {table} WHERE project_key = %s", (project_key,))
+    cur.execute("DELETE FROM bradb_local_circuits WHERE approval_source = %s", (pid,))
+    cur.execute("DELETE FROM bradb_projects WHERE project_key = %s", (project_key,))
+    logger.info(f"既存データの削除完了: project_id={pid}")
+
+
 def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> bool:
     """SQL層とAGE層の整合性チェック。不整合があればFalseを返す。
 
@@ -1660,6 +1772,14 @@ def import_project(args, db_config: dict) -> None:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 ## cur.execute("LOAD 'age'")
                 cur.execute("SET search_path = ag_catalog, \"$user\", public")
+                if getattr(args, "replace", False):
+                    replace_project_data(cur, bundle,
+                                         allow_shrink=getattr(args, "allow_shrink", False))
+                elif _existing_project_key(cur, bundle.project.project_id) is not None:
+                    raise RuntimeError(
+                        f"project_id={bundle.project.project_id} は既に取り込まれています。"
+                        "同じIDで入れ直すには --replace を付けてください"
+                    )
                 project_key = write_to_sql(cur, bundle)
                 write_to_age(cur, bundle)
                 write_history(cur, bundle, project_key)
@@ -1717,6 +1837,10 @@ BIFの正本は project_kind=bif のプロジェクトとしてBRA-DBに取り�
                         help="TLFの説明（project_kind=bra では必須、bif では省略可）")
     parser.add_argument("--project_kind",    default="bra", choices=["bra", "bif"],
                         help="プロジェクト種別。bif はBIFのみを登録するプロジェクト")
+    parser.add_argument("--replace",         action="store_true",
+                        help="同じproject_idの既存データを削除してから入れ直す（BIF正本の差し替え）")
+    parser.add_argument("--allow_shrink",    action="store_true",
+                        help="--replace 時、投入データが既存より少なくても続行する")
     parser.add_argument("--id_format",       default="none", choices=["none", "layer_first"],
                         help="Circuit IDの書式。layer_first は '<層>.<領野>'（例: L3.A8m_L）")
     parser.add_argument("--contributor",     required=True,  help="作成者名")
