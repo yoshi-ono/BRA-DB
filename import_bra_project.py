@@ -186,24 +186,41 @@ COL_REF_LIT_TYPE         = 3    # Literature Type
 COL_REF_BIBTEX           = 4    # BibTeX
 
 # Capability&Mechanismの区切り文字（オントロジー文書 5.6節）
-# Connectionsシート（付録E・手動入力列）
-# ★は必須項目。列番号は0-indexed（括弧内はスプレッドシート上の列）。
-COL_CON_SENDER            = 0    # A(1):  Sender Circuit ID   ★
-COL_CON_RECEIVER          = 3    # D(4):  Receiver Circuit ID ★
-COL_CON_REFERENCE_ID      = 7    # H(8):  Reference ID        ★
-COL_CON_SENDER_RELATION   = 8    # I(9):  Sender Relation     ★（粒度関係）
-COL_CON_RECEIVER_RELATION = 9    # J(10): Receiver Relation   ★（粒度関係）
-COL_CON_TAXON             = 10   # K(11): Taxon
-COL_CON_MEASUREMENT       = 11   # L(12): Measurement method
-COL_CON_POINTERS_LIT      = 12   # M(13): Pointers on literature
-COL_CON_POINTERS_FIG      = 13   # N(14): Pointers on figure
-COL_CON_CONTRIBUTOR       = 30   # AE(31): Contributor        ★
-COL_CON_PROJECT_ID        = 31   # AF(32): Project ID         ★
-
-# Comments列は付録Eの一覧に記載がなく、列位置が未確定。
-# 実行時にヘッダー行から "comment" を含む列を探して解決し、
-# 見つからない場合は下記の暫定値を用いる（要確認事項）。
-COL_CON_COMMENTS_FALLBACK = 14   # O(15): 暫定。付録E確定後に修正すること
+# Connectionsシートの列は、付録Eの記載と実テンプレートで食い違うため
+# （実測で relation 等が7列ずれていた）、固定インデックスに頼らず
+# ヘッダー行の列名から解決する。下表は実テンプレート（YT25ITc…）で確認した
+# デフォルト位置で、ヘッダーが取得できない場合のフォールバックに用いる。
+#   0: Sender Circuit ID (sCID)          ★
+#   1: sCID relation                     ★（粒度関係）
+#   2: Notation of sCID in Literature
+#   3: Receiver Circuit ID (rCID)        ★
+#   4: rCID relation                     ★（粒度関係）
+#   5: Notation of rCID in Literature
+#   7: Comments
+#   8: Reference ID                      ★
+#   9: Taxon / 10: Measurement method
+#  11: Pointers on literature / 12: Pointers on figure
+#  30: Contributor                       ★
+# 各列は「ヘッダー名に含まれる語」で照合する（先に一致した列を採用）。
+CON_COLUMN_MATCHERS = [
+    ("sender",        ("sender circuit",)),
+    ("s_relation",    ("scid relation", "sender relation")),
+    ("receiver",      ("receiver circuit",)),
+    ("r_relation",    ("rcid relation", "receiver relation")),
+    ("reference_id",  ("reference id",)),
+    ("taxon",         ("taxon",)),
+    ("measurement",   ("measurement method",)),
+    ("pointers_lit",  ("pointers on literature",)),
+    ("pointers_fig",  ("pointers on figure",)),
+    ("comments",      ("comment",)),
+    ("contributor",   ("contributor",)),
+]
+# フォールバック（ヘッダーが無い/壊れている場合のみ使用）
+CON_FALLBACK = {
+    "sender": 0, "s_relation": 1, "receiver": 3, "r_relation": 4,
+    "reference_id": 8, "taxon": 9, "measurement": 10,
+    "pointers_lit": 11, "pointers_fig": 12, "comments": 7, "contributor": 30,
+}
 
 # Relation記号（オントロジー 4.2.3・粒度関係）
 #   =  exactMatch : Circuit ID = 文献記載回路
@@ -714,6 +731,18 @@ def _normalize_relation(raw: str) -> Optional[str]:
     return s or None
 
 
+# スプレッドシート上でセルが空であることを表す定型句。データとしては空扱いにする。
+_PLACEHOLDER_VALUES = {"(no description)", "n/a", "na", "-", "#error: reference id"}
+
+
+def _blank_if_placeholder(raw: str) -> Optional[str]:
+    """'(No description)' 等のプレースホルダ文字列を None に正規化する。"""
+    s = (raw or "").strip()
+    if not s or s.lower() in _PLACEHOLDER_VALUES:
+        return None
+    return s
+
+
 def _derive_flow(comments: str) -> Optional[str]:
     """Comments列の自由記述から投射の向きを導出する。
 
@@ -731,20 +760,41 @@ def _derive_flow(comments: str) -> Optional[str]:
     return None
 
 
-def _resolve_comments_column(header: list) -> int:
-    """ヘッダー行からComments列の位置を解決する。
+def _resolve_connection_columns(header: list) -> dict:
+    """Connectionsシートのヘッダーから各列の位置を解決する。
 
-    付録EのConnectionsシート列一覧にComments列の記載がないため、
-    ヘッダー名から探す。見つからない場合は暫定値を返す（要確認事項）。
+    付録Eの列番号は実テンプレートと食い違う（実測で relation 等が7列ずれていた）ため、
+    列名で照合する。相対順序を保つため「まだ割り当てていない最初の一致列」を採る
+    （例: Reference ID と [Reference ID] のように同名を含む列が複数あっても先頭を採用）。
+    ヘッダーが取得できない場合のみフォールバックの固定インデックスを用いる。
     """
-    for i, name in enumerate(header or []):
-        if "comment" in (name or "").strip().lower():
-            return i
-    logger.warning(
-        f"ConnectionsシートのComments列をヘッダーから特定できません。"
-        f"暫定値 index={COL_CON_COMMENTS_FALLBACK} を使用します（付録E確定後に要修正）"
-    )
-    return COL_CON_COMMENTS_FALLBACK
+    if not header:
+        logger.warning("Connectionsシートのヘッダーを取得できません。フォールバック列位置を使用します")
+        return dict(CON_FALLBACK)
+    norm = [(c or "").strip().lower() for c in header]
+    used = set()
+    resolved = {}
+    for key, needles in CON_COLUMN_MATCHERS:
+        found = None
+        for i, name in enumerate(norm):
+            if i in used:
+                continue
+            if any(nd in name for nd in needles):
+                found = i
+                break
+        if found is not None:
+            resolved[key] = found
+            used.add(found)
+        else:
+            resolved[key] = CON_FALLBACK[key]
+            logger.warning(
+                f"Connectionsシートの列 '{key}' をヘッダーから特定できません。"
+                f"フォールバック index={CON_FALLBACK[key]} を使用します"
+            )
+    logger.info(f"Connections列マップ: "
+                + ", ".join(f"{k}={resolved[k]}" for k in
+                            ("sender","s_relation","receiver","r_relation","reference_id","comments")))
+    return resolved
 
 
 def _load_connections_csv(filepath: str, contributor: str,
@@ -767,28 +817,28 @@ def _load_connections_csv(filepath: str, contributor: str,
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
         header = next(reader, None)
-        col_comments = _resolve_comments_column(header)
+        col = _resolve_connection_columns(header)
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
-            sender   = _safe_get(row, COL_CON_SENDER).strip()
-            receiver = _safe_get(row, COL_CON_RECEIVER).strip()
+            sender   = _safe_get(row, col["sender"]).strip()
+            receiver = _safe_get(row, col["receiver"]).strip()
             if not sender or not receiver:
                 continue
-            comments = _safe_get(row, col_comments) or None
+            comments = _safe_get(row, col["comments"]) or None
             connections.append(ConnectionData(
                 sender_circuit_id=sender,
                 receiver_circuit_id=receiver,
-                reference_id=_safe_get(row, COL_CON_REFERENCE_ID) or None,
-                sender_relation=_normalize_relation(_safe_get(row, COL_CON_SENDER_RELATION)),
-                receiver_relation=_normalize_relation(_safe_get(row, COL_CON_RECEIVER_RELATION)),
-                taxon=_safe_get(row, COL_CON_TAXON) or None,
-                measurement_method=_safe_get(row, COL_CON_MEASUREMENT) or None,
-                pointers_on_literature=_safe_get(row, COL_CON_POINTERS_LIT) or None,
-                pointers_on_figure=_safe_get(row, COL_CON_POINTERS_FIG) or None,
+                reference_id=_blank_if_placeholder(_safe_get(row, col["reference_id"])),
+                sender_relation=_normalize_relation(_safe_get(row, col["s_relation"])),
+                receiver_relation=_normalize_relation(_safe_get(row, col["r_relation"])),
+                taxon=_blank_if_placeholder(_safe_get(row, col["taxon"])),
+                measurement_method=_safe_get(row, col["measurement"]) or None,
+                pointers_on_literature=_safe_get(row, col["pointers_lit"]) or None,
+                pointers_on_figure=_safe_get(row, col["pointers_fig"]) or None,
                 comments=comments,
                 derived_flow=_derive_flow(comments),
-                contributor=_safe_get(row, COL_CON_CONTRIBUTOR) or contributor,
+                contributor=_safe_get(row, col["contributor"]) or contributor,
             ))
     logger.info(f"Connectionsシート: {len(connections)}件"
                 + (f" (Review End Line={review_endline})" if review_endline else ""))
