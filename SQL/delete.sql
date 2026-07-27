@@ -1,3 +1,5 @@
+SET search_path = ag_catalog, "$user", public;
+
 DELETE FROM bradb_bra_node_history;
 DELETE FROM bradb_import_log;
 DELETE FROM bradb_project_literature;
