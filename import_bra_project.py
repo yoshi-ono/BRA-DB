@@ -1465,6 +1465,7 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
         s_key = _cypher_value(cn.sender_circuit_id)
         r_key = _cypher_value(cn.receiver_circuit_id)
         props = _cypher_props({
+            "project_id":         bundle.project.project_id,  # 整合性照合・削除の基準（常に付与）
             "sender_relation":    cn.sender_relation,
             "receiver_relation":  cn.receiver_relation,
             "reference_id":       cn.reference_id,
@@ -1599,12 +1600,12 @@ def _count_existing(cur, project_id: str) -> tuple:
         (project_id,)
     )
     n_circuits = cur.fetchone()["cnt"]
-    src = _cypher_value(project_id)
+    pid_lit = _cypher_value(project_id)
     cur.execute(f"""
         SELECT cnt::text::int AS cnt
         FROM cypher('bradb_graph', $$
             MATCH ()-[e:PROJECTS]->()
-            WHERE e.approval_source = {src}
+            WHERE e.project_id = {pid_lit}
             RETURN count(e)
         $$) AS (cnt agtype)
     """)
@@ -1667,7 +1668,7 @@ def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = Fals
     cur.execute(f"""
         SELECT * FROM cypher('bradb_graph', $$
             MATCH ()-[e:PROJECTS]->()
-            WHERE e.approval_source = {src}
+            WHERE e.project_id = {pid_lit}
             DELETE e
         $$) AS (result agtype)
     """)
@@ -1770,12 +1771,12 @@ def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> boo
     # --- Connection: AGE層の PROJECTS エッジ数を突き合わせる ---
     expected_conn = len(bundle.connections)
     if expected_conn:
-        src_literal = _cypher_value(bundle.project.project_id)
+        pid_literal = _cypher_value(bundle.project.project_id)
         cur.execute(f"""
             SELECT cnt::text::int AS cnt
             FROM cypher('bradb_graph', $$
                 MATCH ()-[e:PROJECTS]->()
-                WHERE e.approval_source = {src_literal}
+                WHERE e.project_id = {pid_literal}
                 RETURN count(e)
             $$) AS (cnt agtype)
         """)
