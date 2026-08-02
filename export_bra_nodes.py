@@ -1,6 +1,6 @@
 """
 export_bra_nodes.py
-BRA-DB 全BRA Node 出力・完備性検証プログラム v0.2
+BRA-DB 全BRA Node 出力・完備性検証プログラム v0.3
 
 目的:
     import_bra_project.py の逆向き処理。BRA-DB（PostgreSQL + Apache AGE）から
@@ -28,9 +28,13 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.2
     - BRANode標準プロパティ: node_id, project_id, node_role, capability, requirements,
       output_semantics, interface, implementation, region_category, current_version, contributor
     - node_role プレフィックス: R.=Requirement / C.=Capability / U.=Unit / A.=Assembly
-    - エッジ: SUBNODE / PROJECTS_TO / MAPS_TO_BIF
-    - LocalCircuit は SQL(bradb_local_circuits) にプロジェクト連結列が無いため、
-      現状スキーマではプロジェクト単位に紐づけられない → グローバルに出力し、レポートで明示。
+    - エッジ: SUBNODE / PROJECTS_TO / MAPS_TO_BIF / MAPS_TO_LOCAL（MAPS_TO_LOCALはimport v3.0で追加）
+    - 回路分類（import v3.0準拠）: WholeBIF実在→BIFCircuit（ID参照）/ 未登録→LocalCircuit（属性つき実体・審査前の待機状態）
+    - LocalCircuit は MAPS_TO_LOCAL 経由で当該プロジェクトに紐づくものを出力（v0.3）。
+      未参照のLocal定義はプロジェクト連結列が無いため絞り込みに含まれない（レポートで明示）。
+
+対応バージョン:
+    - import_bra_project.py v3.0（WholeBIF実在ベース分類・MAPS_TO_LOCAL）を前提とする。
 
 スコープ外（今後の拡張）:
     - BIF器官セレクタ（SABRA ID起点）。ROSETTAによるSABRA ID正規化を前提に別途実装。
@@ -201,7 +205,7 @@ def export_nodes_by_subtree(cur, project_id: str, root_node_id: str) -> list:
 
 
 def export_edges(cur, project_id: str) -> list:
-    """SUBNODE / PROJECTS_TO / MAPS_TO_BIF を当該プロジェクトのBRANode起点で取得する。"""
+    """SUBNODE / PROJECTS_TO / MAPS_TO_BIF / MAPS_TO_LOCAL を当該プロジェクトのBRANode起点で取得する。"""
     lit = _cypher_value(project_id)
     edges = []
 
@@ -238,13 +242,37 @@ def export_edges(cur, project_id: str) -> list:
         edges.append({"edge_type": "MAPS_TO_BIF", "from": agt(r["from_id"]),
                       "to": agt(r["to_circuit"]), "prop": None})
 
+    # v0.3: MAPS_TO_LOCAL（BRANode → LocalCircuit）。import v3.0で追加された辺。
+    cur.execute(f"""
+        SELECT * FROM cypher('{GRAPH_NAME}', $$
+            MATCH (a:BRANode {{project_id: {lit}}})-[r:MAPS_TO_LOCAL]->(b:LocalCircuit)
+            RETURN a.node_id, b.circuit_id
+        $$) AS (from_id agtype, to_circuit agtype)
+    """)
+    for r in cur.fetchall():
+        edges.append({"edge_type": "MAPS_TO_LOCAL", "from": agt(r["from_id"]),
+                      "to": agt(r["to_circuit"]), "prop": None})
+
     return edges
 
 
-def export_local_circuits(cur) -> list:
-    """SQL bradb_local_circuits から全LocalCircuitを取得（プロジェクト連結列が無いためグローバル）。"""
+def export_local_circuits(cur, circuit_ids=None) -> list:
+    """SQL bradb_local_circuits から LocalCircuit を取得する。
+
+    circuit_ids を渡すとその集合に絞る（v0.3: プロジェクトのMAPS_TO_LOCAL参照先で絞り込み）。
+    None の場合は全件（グローバル）。
+    """
     cols = ", ".join(LOCAL_CIRCUIT_COLS)
-    cur.execute(f"SELECT {cols} FROM bradb_local_circuits ORDER BY circuit_id")
+    if circuit_ids is not None:
+        if not circuit_ids:
+            return []
+        cur.execute(
+            f"SELECT {cols} FROM bradb_local_circuits "
+            f"WHERE circuit_id = ANY(%s) ORDER BY circuit_id",
+            (list(circuit_ids),),
+        )
+    else:
+        cur.execute(f"SELECT {cols} FROM bradb_local_circuits ORDER BY circuit_id")
     out = []
     for r in cur.fetchall():
         d = {"kind": "LocalCircuit"}
@@ -329,8 +357,8 @@ def build_completeness_report(cur, project_id, nodes, edges, bif, local,
         "generated_at": datetime.now().isoformat(),
         "node_count_exported": len(nodes),
         "edge_counts": edge_counts,
-        "bif_circuit_count": len(bif),
-        "local_circuit_count_global": len(local),
+        "bif_circuit_count": len(bif),          # WholeBIFに実在＝BIF（参照）
+        "local_circuit_count": len(local),      # WholeBIF未登録＝Local（待機状態）
         "attr_null_counts": null_counts,
         "warnings": [],
     }
@@ -351,14 +379,22 @@ def build_completeness_report(cur, project_id, nodes, edges, bif, local,
         report["warnings"].append(
             "subtreeスコープのため全プロジェクトのAGE/SQL整合チェックは省略（Projectモードで確認可）。")
 
-    if len(local) == 0 and (len(bif) > 0 or edge_counts.get("MAPS_TO_BIF", 0) > 0):
+    # v0.3: MAPS_TO_LOCAL の参照先が bradb_local_circuits に実体を持つか（取り込みの完備性）。
+    #       import v3.0 では Local回路は属性つきで格納されるべき。辺があるのに行が無い＝不整合。
+    local_ids = {lc.get("circuit_id") for lc in local}
+    dangling = sorted({e["to"] for e in edges
+                       if e["edge_type"] == "MAPS_TO_LOCAL" and e["to"]
+                       and e["to"] not in local_ids})
+    if dangling:
         report["warnings"].append(
-            "bradb_local_circuits が0件だが BIFCircuit / MAPS_TO_BIF が存在する。"
-            "ローカル回路がBIFCircuitに誤分類されている可能性（不具合レポート参照）。")
+            f"MAPS_TO_LOCAL の参照先が bradb_local_circuits に見つかりません: {dangling}。"
+            "LocalCircuitの実体（属性）が取り込まれていない可能性（要確認）。")
 
+    # 注記: プロジェクト連結列は無いが、v3.0の MAPS_TO_LOCAL 辺経由でプロジェクトのLocalに絞り込み済み。
+    #       ただし、どのノードからも参照されないLocal定義（未参照回路）は絞り込みに含まれない。
     report["warnings"].append(
-        "注意: bradb_local_circuits にプロジェクト連結列が無いため、"
-        "LocalCircuitはグローバル出力（プロジェクト単位に絞れない）。")
+        "注意: LocalCircuitは MAPS_TO_LOCAL で当該プロジェクトに紐づくもののみ出力。"
+        "どのノードからも参照されない未参照Local定義は含まれない（bradb_local_circuits にプロジェクト連結列が無いため）。")
     return report
 
 
@@ -373,8 +409,8 @@ def print_report(report: dict) -> None:
     else:
         logger.info("BRANode 件数（subtree出力）=%s", report["node_count_exported"])
     logger.info("エッジ件数: %s", report["edge_counts"])
-    logger.info("BIFCircuit(参照)=%s / LocalCircuit(グローバル)=%s",
-                report["bif_circuit_count"], report["local_circuit_count_global"])
+    logger.info("BIFCircuit(WholeBIF実在・参照)=%s / LocalCircuit(未登録・当該P)=%s",
+                report["bif_circuit_count"], report["local_circuit_count"])
     logger.info("主要属性NULL件数: %s", report["attr_null_counts"])
     for w in report["warnings"]:
         logger.warning(w)
@@ -455,7 +491,12 @@ def export_one(cur, project_id, outdir, fmt, verify_only, subtree_root=None) -> 
     bif_ids = sorted({e["to"] for e in edges
                       if e["edge_type"] == "MAPS_TO_BIF" and e["to"]})
     bif = [{"kind": "BIFCircuit", "circuit_id": cid} for cid in bif_ids]
-    local = export_local_circuits(cur)
+
+    # v0.3: LocalCircuitは、当該プロジェクトのノードが MAPS_TO_LOCAL で参照する回路に絞る
+    #       （import v3.0で辺が張られるようになったため、グラフ経由でプロジェクトに紐づけ可能）。
+    local_ref_ids = sorted({e["to"] for e in edges
+                            if e["edge_type"] == "MAPS_TO_LOCAL" and e["to"]})
+    local = export_local_circuits(cur, circuit_ids=local_ref_ids)
     circuits = bif + local
 
     report = build_completeness_report(cur, project_id, nodes, edges, bif, local,
