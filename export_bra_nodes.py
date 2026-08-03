@@ -1,6 +1,6 @@
 """
 export_bra_nodes.py
-BRA-DB 全BRA Node 出力・完備性検証プログラム v0.3
+BRA-DB 全BRA Node 出力・完備性検証プログラム v0.3a
 
 目的:
     import_bra_project.py の逆向き処理。BRA-DB（PostgreSQL + Apache AGE）から
@@ -35,6 +35,11 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.3
 
 対応バージョン:
     - import_bra_project.py v3.0（WholeBIF実在ベース分類・MAPS_TO_LOCAL）を前提とする。
+
+変更履歴:
+    v0.3a (2026-08-03): Apache AGE における関係プロパティ参照の互換性修正（バグ修正）
+        - SUBNODEエッジ取得時、関係プロパティ order のドット参照（r.order）が
+          構文エラーとなる環境があるため、ブラケット参照（r['order']）へ変更。
 
 スコープ外（今後の拡張）:
     - BIF器官セレクタ（SABRA ID起点）。ROSETTAによるSABRA ID正規化を前提に別途実装。
@@ -212,7 +217,7 @@ def export_edges(cur, project_id: str) -> list:
     cur.execute(f"""
         SELECT * FROM cypher('{GRAPH_NAME}', $$
             MATCH (a:BRANode {{project_id: {lit}}})-[r:SUBNODE]->(b:BRANode)
-            RETURN a.node_id, b.node_id, r.order
+            RETURN a.node_id, b.node_id, r['order']
         $$) AS (from_id agtype, to_id agtype, ord agtype)
     """)
     for r in cur.fetchall():
