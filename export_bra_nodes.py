@@ -1,6 +1,6 @@
 """
 export_bra_nodes.py
-BRA-DB 全BRA Node 出力・完備性検証プログラム v0.3a
+BRA-DB 全BRA Node 出力・完備性検証プログラム v0.4
 
 目的:
     import_bra_project.py の逆向き処理。BRA-DB（PostgreSQL + Apache AGE）から
@@ -19,7 +19,7 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.3a
     - BIF器官（単層）: 本版では未実装（別途）
 
 リストモード（起点を選ぶためのカタログ出力）:
-    - --list projects : project_id + roi_label + tlf + ノード件数
+    - --list projects : project_id + project_kind + roi_label + tlf + ノード件数
     - --list nodes    : node_id + project_id + node_role + capability（既定=Requirementのみ / --all_roles で全種）
 
 設計メモ（import_bra_project.py v2.6 / bradb_ddl_v4.sql に準拠）:
@@ -27,16 +27,28 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.3a
     - この環境のAGEは2引数版 cypher() のみ。値はCypherリテラルとして埋め込む。
     - BRANode標準プロパティ: node_id, project_id, node_role, capability, requirements,
       output_semantics, interface, implementation, region_category, current_version, contributor
-    - node_role プレフィックス: R.=Requirement / C.=Capability / U.=Unit / A.=Assembly
-    - エッジ: SUBNODE / PROJECTS_TO / MAPS_TO_BIF / MAPS_TO_LOCAL（MAPS_TO_LOCALはimport v3.0で追加）
-    - 回路分類（import v3.0準拠）: WholeBIF実在→BIFCircuit（ID参照）/ 未登録→LocalCircuit（属性つき実体・審査前の待機状態）
+    - node_role プレフィックス: R.=Requirement / C.=Capability / U.=Uniform / A.=Assembly
+      （オントロジー 5.1.1節。v4.1で Unit→Uniform / Action→Assembly に是正）
+    - エッジ: SUBNODE / PROJECTS_TO / MAPS_TO_BIF / MAPS_TO_LOCAL
+      ＋ PROJECTS（Circuit間の投射・Connectionsシート由来。import v3.1で追加）
+    - 回路分類（import v3.1準拠）: 承認済みBIF正本に実在→BIFCircuit / 未登録→LocalCircuit
+      v4.1でBIFCircuitも属性つき実体となり、bradb_local_circuits に circuit_kind='bif' で格納される。
     - LocalCircuit は MAPS_TO_LOCAL 経由で当該プロジェクトに紐づくものを出力（v0.3）。
       未参照のLocal定義はプロジェクト連結列が無いため絞り込みに含まれない（レポートで明示）。
 
 対応バージョン:
-    - import_bra_project.py v3.0（WholeBIF実在ベース分類・MAPS_TO_LOCAL）を前提とする。
+    - import_bra_project.py v3.1 / bradb_ddl_v4.sql + bradb_migration_v4_to_v41.sql を前提とする。
 
 変更履歴:
+    v0.4 (2026-08-05): v4.1スキーマ追随（機能追加）
+        - PROJECTS エッジ（Circuit間の投射・Connection）のエクスポートを追加。
+          BIFのみプロジェクト（project_kind='bif'）では、これが出力の本体となる。
+          従来はBRANode起点の辺しか出しておらず、Connectionが全く出力されなかった。
+        - Circuitの出力列に circuit_kind / region / layer / 認可3列を追加。
+        - BIFCircuit を circuit_id のみの参照から、属性つき実体の出力に変更。
+        - project_kind を扱い、BIFのみプロジェクトではBRANode不在を正常として扱う
+          （従来はノード0件で「不一致」警告が出ていた）。
+        - node_role の Unit→Uniform 是正に追随（--list nodes の既定フィルタ等）。
     v0.3a (2026-08-03): Apache AGE における関係プロパティ参照の互換性修正（バグ修正）
         - SUBNODEエッジ取得時、関係プロパティ order のドット参照（r.order）が
           構文エラーとなる環境があるため、ブラケット参照（r['order']）へ変更。
@@ -96,10 +108,24 @@ BRANODE_PROPS = [
     "region_category", "current_version", "contributor",
 ]
 
-# LocalCircuit（SQL bradb_local_circuits）の主要属性
-LOCAL_CIRCUIT_COLS = [
-    "circuit_id", "source_of_id", "names", "graph_order",
-    "is_uniform", "transmitter", "modulation_type", "sub_circuit_ids", "contributor",
+# Circuit（SQL bradb_local_circuits）の主要属性。
+# v4.1で本テーブルは local / bif 双方を収容する Circuit マスタに一般化された。
+CIRCUIT_COLS = [
+    "circuit_id", "circuit_kind", "source_of_id", "names", "graph_order",
+    "is_uniform", "transmitter", "modulation_type", "sub_circuit_ids",
+    "region", "layer", "approval_status", "approval_source", "verified_at",
+    "contributor",
+]
+# 後方互換のための別名（v0.3以前の呼称）
+LOCAL_CIRCUIT_COLS = CIRCUIT_COLS
+
+# PROJECTS エッジ（Connectionsシート由来）のプロパティ。
+# sender/receiver relation は投射の向きではなく、Circuit IDと文献記載回路名との
+# 粒度関係（オントロジー 4.2.3）。向きは derived_flow（Comments列由来）に入る。
+PROJECTS_EDGE_PROPS = [
+    "sender_relation", "receiver_relation", "reference_id", "taxon",
+    "measurement_method", "comments", "derived_flow",
+    "approval_status", "approval_source",
 ]
 
 
@@ -159,7 +185,8 @@ def get_all_project_ids(cur) -> list:
 def get_project_meta(cur, project_id: str) -> dict:
     cur.execute("""
         SELECT project_id, roi_circuit_id, roi_label, tlf_description, tlf_label,
-               contributor, import_status, cobrac_generated, cultivate_source, version
+               contributor, import_status, cobrac_generated, cultivate_source, version,
+               project_kind
         FROM bradb_projects WHERE project_id = %s
     """, (project_id,))
     row = cur.fetchone()
@@ -248,9 +275,10 @@ def export_edges(cur, project_id: str) -> list:
                       "to": agt(r["to_circuit"]), "prop": None})
 
     # v0.3: MAPS_TO_LOCAL（BRANode → LocalCircuit）。import v3.0で追加された辺。
+    # ※ v4.1ではBIF正本のCircuitがBIFCircuitラベルを持つため、ラベル無しで受ける
     cur.execute(f"""
         SELECT * FROM cypher('{GRAPH_NAME}', $$
-            MATCH (a:BRANode {{project_id: {lit}}})-[r:MAPS_TO_LOCAL]->(b:LocalCircuit)
+            MATCH (a:BRANode {{project_id: {lit}}})-[r:MAPS_TO_LOCAL]->(b)
             RETURN a.node_id, b.circuit_id
         $$) AS (from_id agtype, to_circuit agtype)
     """)
@@ -261,13 +289,44 @@ def export_edges(cur, project_id: str) -> list:
     return edges
 
 
+def export_projects_edges(cur, project_id: str) -> list:
+    """PROJECTS（Circuit → Circuit の投射・Connectionsシート由来）を取得する。
+
+    import v3.1 が各エッジに project_id を刻んでいるため、それで絞り込む。
+    BRANode起点の辺とは独立しており、BIFのみプロジェクトではこれが出力の本体となる。
+    プロパティ名は予約語を含まないが、ドット参照の互換性問題を避けるため
+    ブラケット参照（r['key']）で取得する（v0.3aの order と同じ理由）。
+    """
+    lit = _cypher_value(project_id)
+    ret = ", ".join(f"r['{k}']" for k in PROJECTS_EDGE_PROPS)
+    as_cols = ", ".join(f"{k} agtype" for k in PROJECTS_EDGE_PROPS)
+    cur.execute(f"""
+        SELECT * FROM cypher('{GRAPH_NAME}', $$
+            MATCH (a)-[r:PROJECTS]->(b)
+            WHERE r.project_id = {lit}
+            RETURN a.circuit_id, b.circuit_id, {ret}
+        $$) AS (from_circuit agtype, to_circuit agtype, {as_cols})
+    """)
+    out = []
+    for row in cur.fetchall():
+        rec = {
+            "edge_type": "PROJECTS",
+            "from": agt(row["from_circuit"]),
+            "to": agt(row["to_circuit"]),
+        }
+        rec.update({k: agt(row[k]) for k in PROJECTS_EDGE_PROPS})
+        out.append(rec)
+    logger.info("PROJECTS（Connection）: %d件", len(out))
+    return out
+
+
 def export_local_circuits(cur, circuit_ids=None) -> list:
     """SQL bradb_local_circuits から LocalCircuit を取得する。
 
     circuit_ids を渡すとその集合に絞る（v0.3: プロジェクトのMAPS_TO_LOCAL参照先で絞り込み）。
     None の場合は全件（グローバル）。
     """
-    cols = ", ".join(LOCAL_CIRCUIT_COLS)
+    cols = ", ".join(CIRCUIT_COLS)
     if circuit_ids is not None:
         if not circuit_ids:
             return []
@@ -280,8 +339,30 @@ def export_local_circuits(cur, circuit_ids=None) -> list:
         cur.execute(f"SELECT {cols} FROM bradb_local_circuits ORDER BY circuit_id")
     out = []
     for r in cur.fetchall():
-        d = {"kind": "LocalCircuit"}
-        d.update({c: r[c] for c in LOCAL_CIRCUIT_COLS})
+        # v4.1: circuit_kind により BIFCircuit / LocalCircuit を区別する
+        kind = "BIFCircuit" if r.get("circuit_kind") == "bif" else "LocalCircuit"
+        d = {"kind": kind}
+        d.update({c: r[c] for c in CIRCUIT_COLS})
+        out.append(d)
+    return out
+
+
+def export_circuits_by_project(cur, project_id: str) -> list:
+    """当該プロジェクトが正本として登録したCircuitを取得する（BIFのみプロジェクト用）。
+
+    approval_source に project_id が記録されているため、それで絞り込む。
+    """
+    cols = ", ".join(CIRCUIT_COLS)
+    cur.execute(
+        f"SELECT {cols} FROM bradb_local_circuits "
+        f"WHERE approval_source = %s ORDER BY circuit_id",
+        (project_id,),
+    )
+    out = []
+    for r in cur.fetchall():
+        kind = "BIFCircuit" if r.get("circuit_kind") == "bif" else "LocalCircuit"
+        d = {"kind": kind}
+        d.update({c: r[c] for c in CIRCUIT_COLS})
         out.append(d)
     return out
 
@@ -312,11 +393,11 @@ def count_sql_history_nodes(cur, project_id: str) -> int:
 
 def list_projects(cur) -> list:
     cur.execute("""
-        SELECT p.project_id, p.roi_label, p.tlf_description,
+        SELECT p.project_id, p.project_kind, p.roi_label, p.tlf_description,
                COUNT(DISTINCT h.node_id) AS node_count
         FROM bradb_projects p
         LEFT JOIN bradb_bra_node_history h ON h.project_key = p.project_key
-        GROUP BY p.project_id, p.roi_label, p.tlf_description
+        GROUP BY p.project_id, p.project_kind, p.roi_label, p.tlf_description
         ORDER BY p.project_id
     """)
     return [dict(r) for r in cur.fetchall()]
@@ -347,16 +428,21 @@ def list_nodes(cur, project_id=None, all_roles=False) -> list:
 # =============================================================================
 
 def build_completeness_report(cur, project_id, nodes, edges, bif, local,
-                              scope="project", subtree_root=None) -> dict:
+                              scope="project", subtree_root=None,
+                              project_kind="bra", projects_edges=None) -> dict:
+    projects_edges = projects_edges or []
     edge_counts = {}
     for e in edges:
         edge_counts[e["edge_type"]] = edge_counts.get(e["edge_type"], 0) + 1
+    if projects_edges:
+        edge_counts["PROJECTS"] = len(projects_edges)
 
     key_attrs = ["capability", "requirements", "output_semantics", "node_role"]
     null_counts = {a: sum(1 for n in nodes if not n.get(a)) for a in key_attrs}
 
     report = {
         "project_id": project_id,
+        "project_kind": project_kind,
         "scope": scope,
         "subtree_root": subtree_root,
         "generated_at": datetime.now().isoformat(),
@@ -365,6 +451,7 @@ def build_completeness_report(cur, project_id, nodes, edges, bif, local,
         "bif_circuit_count": len(bif),          # WholeBIFに実在＝BIF（参照）
         "local_circuit_count": len(local),      # WholeBIF未登録＝Local（待機状態）
         "attr_null_counts": null_counts,
+        "projects_edge_count": len(projects_edges),
         "warnings": [],
     }
 
@@ -377,6 +464,18 @@ def build_completeness_report(cur, project_id, nodes, edges, bif, local,
         if not report["node_count_match"]:
             report["warnings"].append(
                 f"ノード件数が不一致: AGE={age_cnt}, 出力={len(nodes)}, SQL履歴={sql_cnt}。")
+        # v0.4: BIFのみプロジェクトはFRGを持たないため、BRANode 0件が正常。
+        if project_kind == "bif":
+            if len(nodes) == 0:
+                report["node_count_match"] = True
+                report["warnings"] = [w for w in report["warnings"]
+                                      if not w.startswith("ノード件数が不一致")]
+                report["warnings"].append(
+                    "project_kind='bif' のためBRANodeは0件（正常）。"
+                    "出力の本体はCircuitとPROJECTSエッジ。")
+            if not projects_edges:
+                report["warnings"].append(
+                    "PROJECTSエッジが0件です。Connectionsシートが取り込まれていない可能性があります。")
     else:  # subtree
         report["node_count_age"] = None
         report["node_count_sql_history"] = None
@@ -405,8 +504,11 @@ def build_completeness_report(cur, project_id, nodes, edges, bif, local,
 
 def print_report(report: dict) -> None:
     tail = f", root={report['subtree_root']}" if report.get("subtree_root") else ""
-    logger.info("===== 完備性レポート: %s (scope=%s%s) =====",
-                report["project_id"], report["scope"], tail)
+    logger.info("===== 完備性レポート: %s (kind=%s, scope=%s%s) =====",
+                report["project_id"], report.get("project_kind", "bra"),
+                report["scope"], tail)
+    if report.get("projects_edge_count"):
+        logger.info("Connection（PROJECTS）: %d件", report["projects_edge_count"])
     if report["scope"] in ("project", "all"):
         logger.info("BRANode 件数  AGE=%s / 出力=%s / SQL履歴=%s → 一致: %s",
                     report["node_count_age"], report["node_count_exported"],
@@ -414,7 +516,7 @@ def print_report(report: dict) -> None:
     else:
         logger.info("BRANode 件数（subtree出力）=%s", report["node_count_exported"])
     logger.info("エッジ件数: %s", report["edge_counts"])
-    logger.info("BIFCircuit(WholeBIF実在・参照)=%s / LocalCircuit(未登録・当該P)=%s",
+    logger.info("BIFCircuit(承認済みBIF正本・参照)=%s / Circuit(当該P・属性つき)=%s",
                 report["bif_circuit_count"], report["local_circuit_count"])
     logger.info("主要属性NULL件数: %s", report["attr_null_counts"])
     for w in report["warnings"]:
@@ -433,13 +535,16 @@ def _write_csv(path, rows, fieldnames):
             w.writerow(row)
 
 
-def write_outputs(outdir, tag, nodes, edges, circuits, report, fmt):
+def write_outputs(outdir, tag, nodes, edges, circuits, report, fmt, projects_edges=None):
     os.makedirs(outdir, exist_ok=True)
     prefix = os.path.join(outdir, _safe_name(tag))
+    projects_edges = projects_edges or []
 
     if fmt == "json":
         with open(f"{prefix}_export.json", "w", encoding="utf-8") as f:
-            json.dump({"nodes": nodes, "edges": edges, "circuits": circuits,
+            json.dump({"nodes": nodes, "edges": edges,
+                       "connections": projects_edges,
+                       "circuits": circuits,
                        "report": report}, f, ensure_ascii=False, indent=2)
         logger.info("出力: %s_export.json", prefix)
     else:
@@ -447,8 +552,13 @@ def write_outputs(outdir, tag, nodes, edges, circuits, report, fmt):
                    ["node_id", "project_id"] + [c for c in BRANODE_PROPS if c != "node_id"])
         _write_csv(f"{prefix}_edges.csv", edges, ["edge_type", "from", "to", "prop"])
         _write_csv(f"{prefix}_circuits.csv", circuits,
-                   ["kind", "circuit_id"] + [c for c in LOCAL_CIRCUIT_COLS if c != "circuit_id"])
+                   ["kind", "circuit_id"] + [c for c in CIRCUIT_COLS if c != "circuit_id"])
         logger.info("出力: %s_nodes.csv / _edges.csv / _circuits.csv", prefix)
+        # v0.4: Connection（Circuit間の投射）は列構成が異なるため別ファイルに出す
+        if projects_edges:
+            _write_csv(f"{prefix}_connections.csv", projects_edges,
+                       ["from", "to"] + PROJECTS_EDGE_PROPS)
+            logger.info("出力: %s_connections.csv (%d件)", prefix, len(projects_edges))
 
     with open(f"{prefix}_completeness.json", "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
@@ -477,6 +587,13 @@ def export_one(cur, project_id, outdir, fmt, verify_only, subtree_root=None) -> 
         logger.error("project_id=%s は bradb_projects に存在しません", project_id)
         return None
 
+    # v0.4: BIFのみを登録するプロジェクト（project_kind='bif'）はFRGを持たない。
+    # BRANodeが0件であることが正常であり、出力の本体はCircuitとPROJECTSエッジ。
+    project_kind = meta.get("project_kind") or "bra"
+    if project_kind == "bif" and subtree_root:
+        logger.error("project_kind='bif' のプロジェクトにFRG部分木はありません: %s", project_id)
+        return None
+
     if subtree_root:
         nodes = export_nodes_by_subtree(cur, project_id, subtree_root)
         if not nodes:
@@ -493,6 +610,10 @@ def export_one(cur, project_id, outdir, fmt, verify_only, subtree_root=None) -> 
     if subtree_root:
         edges = [e for e in edges if e["from"] in scope_ids]
 
+    # v0.4: Circuit間の投射（Connectionsシート由来）。BRANode起点の辺とは独立。
+    # 部分木スコープではFRGの一部しか見ていないため、Circuit全体の投射は出力しない。
+    projects_edges = [] if subtree_root else export_projects_edges(cur, project_id)
+
     bif_ids = sorted({e["to"] for e in edges
                       if e["edge_type"] == "MAPS_TO_BIF" and e["to"]})
     bif = [{"kind": "BIFCircuit", "circuit_id": cid} for cid in bif_ids]
@@ -502,15 +623,28 @@ def export_one(cur, project_id, outdir, fmt, verify_only, subtree_root=None) -> 
     local_ref_ids = sorted({e["to"] for e in edges
                             if e["edge_type"] == "MAPS_TO_LOCAL" and e["to"]})
     local = export_local_circuits(cur, circuit_ids=local_ref_ids)
-    circuits = bif + local
+
+    if project_kind == "bif":
+        # 正本として登録したCircuitを approval_source で取得する。
+        # MAPS_TO_LOCAL 経由の絞り込みでは、FRGが無いため1件も拾えない。
+        owned = export_circuits_by_project(cur, project_id)
+        seen = {c["circuit_id"] for c in local}
+        local = local + [c for c in owned if c["circuit_id"] not in seen]
+        bif = []   # BIF正本自身のCircuitは owned 側に属性つきで含まれる
+        circuits = local
+    else:
+        circuits = bif + local
 
     report = build_completeness_report(cur, project_id, nodes, edges, bif, local,
-                                       scope=scope, subtree_root=subtree_root)
+                                       scope=scope, subtree_root=subtree_root,
+                                       project_kind=project_kind,
+                                       projects_edges=projects_edges)
     print_report(report)
 
     if not verify_only:
         tag = project_id if not subtree_root else f"{project_id}__{subtree_root}"
-        write_outputs(outdir, tag, nodes, edges, circuits, report, fmt)
+        write_outputs(outdir, tag, nodes, edges, circuits, report, fmt,
+                      projects_edges=projects_edges)
     return report
 
 
@@ -568,7 +702,8 @@ def main():
                     logger.info("Project一覧: %d件", len(rows))
                     if not args.verify_only:
                         write_list(args.out, "projects", rows,
-                                   ["project_id", "roi_label", "tlf_description", "node_count"],
+                                   ["project_id", "project_kind", "roi_label",
+                                    "tlf_description", "node_count"],
                                    args.format)
                     return
                 if args.list == "nodes":
