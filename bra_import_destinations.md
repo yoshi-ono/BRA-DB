@@ -1,167 +1,219 @@
 # BRAシートのインポート先一覧
 
-## 1. Projectシート
-- テーブル: 直接の投入先なし（読み取り範囲制御用メタ情報として使用）
-- グラフラベル: なし
+対象: `import_bra_project.py` v3.1 / BRA-DB DDL v4.1
+更新日: 2026-08-10
 
-取り込まれる情報:
-- Review End Line（References/Circuits/Connections/FRG）を読み取り、各シートの読み込み行数を制御する。
+## 1. 全体像
 
-## 2. Referencesシート
-- テーブル:
-  - bradb_literature: Literature ID、DOI、Alternative URL、Literature Type、BibTeX、contributor。
-  - bradb_project_literature: project_key と literature_key の紐付け（どの文献がどのプロジェクト由来か）。
-- グラフラベル: なし
+| BRAシート | PostgreSQL（SQL層） | Apache AGE（グラフ層） |
+|---|---|---|
+| Project | 直接投入なし | 直接投入なし |
+| References | `bradb_literature`, `bradb_project_literature` | なし |
+| Circuits | `bradb_local_circuits`（local / bif 共通のCircuitマスタ） | `LocalCircuit` または `BIFCircuit` |
+| Connections | なし | `PROJECTS`（Circuit間投射） |
+| FRG | `bradb_bra_node_history` | `BRANode`, `SUBNODE`, `PROJECTS_TO`, `MAPS_TO_BIF`, `MAPS_TO_LOCAL` |
 
-## 3. Circuitsシート
-- テーブル:
-  - bradb_local_circuits: makeshift/collection/reference のローカル回路定義（circuit_id、source_of_id、names、graph_order、uniform、transmitter、modulation_type、sub_circuit_ids、contributor）。
-- グラフラベル:
-  - LocalCircuit: ローカル回路ノード（circuit_id をキーにMERGE、source_of_id/is_uniform/transmitter を設定）。
+シート外のCLI引数などから、次のSQLテーブルにも書き込む。
 
-## 4. Connectionsシート
-- テーブル: なし（現バージョンでは未使用）
-- グラフラベル: なし
+- `bradb_projects`: プロジェクト本体
+- `bradb_import_log`: インポート実行ログ
 
-取り込まれる情報:
-- なし（ファイル名は想定されるが、現行コードでは読み込み・書き込み処理がない）。
+すべての書き込みは1トランザクションで行われる。
 
-## 5. FRGシート
-- テーブル:
-  - bradb_bra_node_history: ノード履歴の初期版（node_id、node_role、capability、requirements、output_semantics、interface、implementation、changed_by など）。
-- グラフラベル:
-  - BRANode: FRGの各ノード（Node ID、project_id、node_role、Capability/Mechanism、Requirements、Output Semantics、Projected Circuits、Comments）。
-  - BIFCircuit: MAPS_TO_BIF先の Circuit ID をノード化（circuit_id）。
-- エッジラベル:
-  - SUBNODE: Node ID -> Subnode の親子関係（order付き）。
-  - PROJECTS_TO: Node ID -> Projected Circuit/Node ID の投射関係。
-  - MAPS_TO_BIF: Unitノード -> BIFCircuit の対応関係。
+## 2. Projectシート
 
-## 補足（シート個別ではない共通書き込み）
-- テーブル:
-  - bradb_projects（プロジェクト本体）: project_id、roi_circuit_id、tlf_description、contributor、root_node_id、source_file など。
-  - bradb_import_log（インポートログ）: import_type、agent、source_path、records_inserted、notes。
+ProjectシートはDBへ直接投入せず、各データシートの読み取り範囲を決めるために使用する。
 
-## 列レベル対応表（DBカラム名 <- シート列名）
+| シート列名 | 使用目的 | 備考 |
+|---|---|---|
+| `Sheet Name` | 対象シートの識別 | `References`, `Circuits`, `Connections`, `FRG` を認識する。 |
+| `Review End Line` | 読み取り終了行 | 1-indexed、ヘッダー行を含む。値 `1` はデータ行なしを表す。 |
 
-### Projectシート
+`bradb_projects` の値は主にCLI引数と実行時情報から作られる。
 
-| DBテーブル名 | DBカラム名 | シート列名 | 備考 |
+| DBカラム名 | 入力元 | 備考 |
+|---|---|---|
+| `project_id` | `--project_id` |  |
+| `project_kind` | `--project_kind` | `bra` または `bif`。既定値は `bra`。 |
+| `roi_circuit_id` | `--roi_circuit_id` |  |
+| `roi_label` | `--roi_label` | 省略可。 |
+| `tlf_description` | `--tlf` | `bra` では必須、`bif` では省略可。 |
+| `tlf_label` | `--tlf_label` | 省略可。 |
+| `contributor` | `--contributor` |  |
+| `contributors` | なし | 現行CSV入力では `NULL`。 |
+| `description` | なし | 現行CSV入力では `NULL`。 |
+| `root_node_id` | FRGの先頭ノード | FRGが空なら `NULL`。 |
+| `source_file` | `--dir` | CSVディレクトリ。 |
+| `cobrac_generated` | `--cobrac_generated` | 未指定時は `false`。 |
+| `cultivate_source` | `--cultivate_source` | `HARVEST`, `GRAFT` または `NULL`。 |
+| `import_status` | 固定値 | `imported`。 |
+| `version` | 固定値 | `1`。 |
+
+## 3. Referencesシート
+
+### SQL層
+
+| DBテーブル名 | DBカラム名 | シート列名・入力元 | 備考 |
 |---|---|---|---|
-| なし | なし | Sheet Name | Review End Line表の識別に使用。 |
-| なし | なし | Review End Line | 各シートの読み込み行数制御に使用。 |
+| `bradb_literature` | `literature_id` | `Reference ID` | `ON CONFLICT DO NOTHING`。 |
+| `bradb_literature` | `doi` | `DOI` |  |
+| `bradb_literature` | `url` | `Alternative URL` |  |
+| `bradb_literature` | `literature_type` | `Literature Type` |  |
+| `bradb_literature` | `bibtex` | `BibTeX` |  |
+| `bradb_literature` | `contributor` | `--contributor` |  |
+| `bradb_project_literature` | `project_key` | 登録したプロジェクトの内部キー |  |
+| `bradb_project_literature` | `literature_key` | `Reference ID` から解決 |  |
+| `bradb_project_literature` | `contributor` | `--contributor` |  |
 
-注記:
-- Projectシートの値はDBへ直接INSERTしない。
-- bradb_projects の主要値（project_id, roi_circuit_id, tlf_description, contributor など）はCLI引数から投入される。
+グラフ層への書き込みはない。
 
-### Referencesシート
+## 4. Circuitsシート
 
-| DBテーブル名 | DBカラム名 | シート列名 | 備考 |
-|---|---|---|---|
-| bradb_literature | literature_id | Reference ID | 主キー相当。 |
-| bradb_literature | doi | DOI |  |
-| bradb_literature | url | Alternative URL | シート名は Alternative URL、DBは url。 |
-| bradb_literature | literature_type | Literature Type |  |
-| bradb_literature | bibtex | BibTeX |  |
-| bradb_literature | contributor | (固定値) contributor | 引数 contributor を保存。 |
-| bradb_project_literature | literature_key | Reference ID（経由） | literature_id から内部キーを解決して保存。 |
-| bradb_project_literature | project_key | (プロジェクト内部キー) | 当該インポートの project_key を保存。 |
-| bradb_project_literature | contributor | (固定値) contributor | 引数 contributor を保存。 |
+Circuitsシートは `Source of ID` で投入対象を絞らず、Circuit IDがある全行を読み込む。読み込み後の分類は次のとおり。
 
-### Circuitsシート
+- `project_kind=bif`: 全Circuitを `circuit_kind=bif`, `approval_status=approved` とし、BIF正本として登録する。
+- `project_kind=bra`: BRA-DB内の承認済みBIF正本とCircuit IDを照合する。一致すれば参照先 `BIFCircuit`、不一致なら `LocalCircuit` とする。
+- `Source of ID` は分類条件ではなく、SQLへ保存する出所メタ情報である。
 
-| DBテーブル名 | DBカラム名 | シート列名 | 備考 |
-|---|---|---|---|
-| bradb_local_circuits | circuit_id | Circuit ID | source_of_id が makeshift/collection/reference の行のみ対象。 |
-| bradb_local_circuits | source_of_id | Source of ID | 小文字化して保存。 |
-| bradb_local_circuits | names | Names |  |
-| bradb_local_circuits | graph_order | DHBA graph_order | 数値変換できない場合は NULL。 |
-| bradb_local_circuits | is_uniform | Uniform | 1/true/yes 系を true として保存。 |
-| bradb_local_circuits | transmitter | Transmitter |  |
-| bradb_local_circuits | modulation_type | Functional form Type |  |
-| bradb_local_circuits | sub_circuit_ids | Sub-Circuits | カンマ区切りを配列化してJSON保存。 |
-| bradb_local_circuits | contributor | Contributor | 空の場合は引数 contributor を使用。 |
+### SQL層: `bradb_local_circuits`
 
-### Connectionsシート
+テーブル名は従来のままだが、DDL v4.1では local / bif の両方を収容するCircuitマスタである。
 
-| DBテーブル名 | DBカラム名 | シート列名 | 備考 |
-|---|---|---|---|
-| なし | なし | 全列 | 現行コードで読み込み・書き込み処理なし。 |
+| DBカラム名 | シート列名・入力元 | 備考 |
+|---|---|---|
+| `circuit_id` | `Circuit ID` | 一意キー。`ON CONFLICT DO NOTHING`。 |
+| `circuit_kind` | 分類結果 | `local` または `bif`。 |
+| `source_of_id` | `Source of ID` | 小文字の列挙値へ正規化。`[...]` は `reference`、不明・空は `makeshift`。 |
+| `names` | `Names` |  |
+| `graph_order` | `DHBA graph_order` | 数値変換できない場合は `NULL`。 |
+| `is_uniform` | `Uniform` | `1`, `1.0`, `true`, `yes` を真として扱う。 |
+| `transmitter` | `Transmitter` |  |
+| `modulation_type` | `Functional form Type` |  |
+| `sub_circuit_ids` | `Sub-Circuits` | カンマ区切りをJSON配列化。 |
+| `contributor` | `Contributor` | 空なら `--contributor`。 |
+| `region` | `Circuit ID` から導出 | `--id_format layer_first` の場合に導出。 |
+| `layer` | `Circuit ID` から導出 | `--id_format layer_first` の場合に導出。 |
+| `approval_status` | 分類結果 | BIF正本は `approved`、未照合Localは `unverified`。 |
+| `approval_source` | 分類結果 | BIF正本では自身の `project_id`。Localは `NULL`。 |
+| `verified_at` | インポート時刻 | BIF正本で設定。Localは `NULL`。 |
 
-### FRGシート
+### グラフ層: `LocalCircuit` / `BIFCircuit`
 
-| DBテーブル名 | DBカラム名 | シート列名 | 備考 |
-|---|---|---|---|
-| bradb_bra_node_history | node_id | Node ID | 履歴テーブルへ初期版として保存。 |
-| bradb_bra_node_history | node_role | Node ID（接頭辞判定） | R./C./U./A. から role を決定。 |
-| bradb_bra_node_history | capability | Capability and Mechanism | 区切り文字の前半。 |
-| bradb_bra_node_history | implementation | Capability and Mechanism | 区切り文字の後半。 |
-| bradb_bra_node_history | requirements | Requirements |  |
-| bradb_bra_node_history | output_semantics | Output Semantics |  |
-| bradb_bra_node_history | interface | Projected Circuits | 生テキストを保存。 |
-| bradb_bra_node_history | project_key | (固定値) project_key | 当該インポートの project_key。 |
-| bradb_bra_node_history | version | (固定値) version=1 | 初期版。 |
-| bradb_bra_node_history | change_type | (固定値) change_type=import | 固定値。 |
-| bradb_bra_node_history | changed_by | (固定値) changed_by | 引数 contributor。 |
-| bradb_bra_node_history | change_note | (固定値) change_note=Initial import | 固定値。 |
+`circuit_kind` に応じたラベルで `circuit_id` をキーに `MERGE` し、次のプロパティを設定する。
 
-注記:
-- FRGの Comments は現行実装では bradb_bra_node_history に保存していない（グラフ側BRANodeには保持）。
-
-## 列レベル対応表（グラフプロパティ名 <- シート列名）
-
-### BRANode
-
-| グラフラベル | プロパティ名 | シート列名 | 備考 |
-|---|---|---|---|
-| BRANode | node_id | FRG |  |
-| BRANode | project_id | FRG | (固定値) project_id。CLI引数の project_id を保存。 |
-| BRANode | node_role | FRG | Node ID（接頭辞判定）を元に設定。 |
-| BRANode | capability | FRG | Capability and Mechanism の前半。 |
-| BRANode | implementation | FRG | Capability and Mechanism の後半。 |
-| BRANode | requirements | FRG |  |
-| BRANode | output_semantics | FRG |  |
-| BRANode | interface | FRG | Projected Circuits を生テキストで保持。 |
-| BRANode | comments | FRG |  |
-| BRANode | current_version | FRG | (固定値) current_version=1。 |
-| BRANode | contributor | FRG | (固定値) contributor。CLI引数 contributor を保存。 |
-| BRANode | created_at | FRG | (固定値) created_at。インポート時刻。 |
-| BRANode | updated_at | FRG | (固定値) updated_at。インポート時刻。 |
-
-注記:
-- BRANode.region_category は現行実装では入力元シート列がなく、NULLのまま。
-
-### LocalCircuit
-
-| グラフラベル | プロパティ名 | シート列名 | 備考 |
-|---|---|---|---|
-| LocalCircuit | circuit_id | Circuits | この値でMERGE（キー）。 |
-| LocalCircuit | source_of_id | Circuits | ON CREATE SET で設定。 |
-| LocalCircuit | is_uniform | Circuits | ON CREATE SET で設定。 |
-| LocalCircuit | transmitter | Circuits | ON CREATE SET で設定。 |
-
-注記:
-- Circuitsシートの Names / graph_order / modulation_type / sub_circuit_ids はSQLには保存されるが、グラフのLocalCircuitプロパティには現行実装で保存していない。
-
-### BIFCircuit
-
-| グラフラベル | プロパティ名 | シート列名 | 備考 |
-|---|---|---|---|
-| BIFCircuit | circuit_id | FRG | U.ノード行の Circuit ID から生成しMERGE。 |
-
-### エッジ
-
-| エッジラベル | プロパティ名 | シート列名 | 備考 |
-|---|---|---|---|
-| SUBNODE | order | FRG | Node ID -> 各Subnode。orderは並び順（1始まり）。 |
-| PROJECTS_TO | なし | FRG | Node ID -> 各Projected先ID。 |
-| MAPS_TO_BIF | なし | FRG | Unitノード Node ID -> BIFCircuit.circuit_id。 |
-
-### 参考（グラフに投入されないシート）
-
-| シート | 状態 |
+| プロパティ名 | 入力元 |
 |---|---|
-| Project | グラフ投入なし（読み込み範囲制御のみ）。 |
-| References | グラフ投入なし（SQLのみ）。 |
-| Connections | グラフ投入なし（現行未使用）。 |
+| `circuit_id` | `Circuit ID` |
+| `names` | `Names` |
+| `region` | `Circuit ID` から導出 |
+| `layer` | `Circuit ID` から導出 |
+| `circuit_kind` | 分類結果 |
+| `source_of_id` | 正規化した `Source of ID` |
+| `is_uniform` | `Uniform` |
+| `transmitter` | `Transmitter` |
+| `approval_status` | 分類結果 |
+| `approval_source` | 分類結果 |
+
+`graph_order`, `modulation_type`, `sub_circuit_ids`, `contributor`, `verified_at` はSQL層には保存されるが、現行実装ではグラフプロパティに保存されない。
+
+通常のBRAプロジェクトで承認済みBIFに一致したCircuitは、Circuitsシートの属性を `bradb_local_circuits` へ再投入しない。既存のBIF正本を参照する `BIFCircuit` として扱う。
+
+## 5. Connectionsシート
+
+ConnectionsシートはSQL層には保存せず、AGE層へ Circuit間の `PROJECTS` エッジとして保存する。列位置は原則としてヘッダー名から解決し、解決できない列だけ既定位置を使う。
+
+### グラフ層: `PROJECTS`
+
+始点は Sender Circuit、終点は Receiver Circuit である。両端は `circuit_id` で検索し、ラベルを限定しないため `BIFCircuit` / `LocalCircuit` のどちらでもよい。
+
+| エッジプロパティ名 | シート列名・入力元 | 備考 |
+|---|---|---|
+| `project_id` | `--project_id` | 整合性照合と削除範囲の基準。 |
+| `sender_relation` | `sCID relation` / `Sender Relation` | 先頭のアポストロフィを除去。`=`, `<`, `>`。 |
+| `receiver_relation` | `rCID relation` / `Receiver Relation` | 先頭のアポストロフィを除去。`=`, `<`, `>`。 |
+| `reference_id` | `Reference ID` | プレースホルダは `NULL`。 |
+| `taxon` | `Taxon` | プレースホルダは `NULL`。 |
+| `measurement_method` | `Measurement method` |  |
+| `comments` | `Comments` | 原文を保持。 |
+| `derived_flow` | `Comments` から導出 | `Feedforward` または `Feedback`。 |
+| `approval_status` | 分類結果 | BIF正本では `approved`、通常BRAでは `unverified`。 |
+| `approval_source` | 分類結果 | BIF正本では自身の `project_id`。 |
+| `created_at` | インポート時刻 |  |
+
+次の列は読み込まれるが、現行実装ではSQL・AGEのどちらにも書き込まれない。
+
+- `Pointers on literature`
+- `Pointers on figure`
+- Connectionsシートの `Contributor`
+
+## 6. FRGシート
+
+### SQL層: `bradb_bra_node_history`
+
+各ノードを初期バージョンの履歴として保存する。
+
+| DBカラム名 | シート列名・入力元 | 備考 |
+|---|---|---|
+| `node_id` | `Node ID` |  |
+| `project_key` | 登録したプロジェクトの内部キー |  |
+| `version` | 固定値 | `1`。 |
+| `node_role` | `Node ID` の接頭辞 | `R.` = Requirement, `C.` = Capability, `U.` = Uniform, `A.` = Assembly。 |
+| `capability` | `Capability and Mechanism` | 区切り文字より前。 |
+| `implementation` | `Capability and Mechanism` | 区切り文字より後。 |
+| `requirements` | `Requirements` |  |
+| `output_semantics` | `Output Semantics` |  |
+| `interface` | `Projected Circuits` | 生テキスト。 |
+| `region_category` | 入力なし | 現行CSV入力では `NULL`。 |
+| `change_type` | 固定値 | `import`。 |
+| `changed_by` | `--contributor` |  |
+| `change_note` | 固定値 | `Initial import`。 |
+
+`Comments` はデータクラスへ読み込まれるが、SQL履歴には保存されない。
+
+### グラフ層: `BRANode`
+
+| プロパティ名 | シート列名・入力元 |
+|---|---|
+| `node_id` | `Node ID` |
+| `project_id` | `--project_id` |
+| `node_role` | `Node ID` の接頭辞から判定 |
+| `capability` | `Capability and Mechanism` の前半 |
+| `implementation` | `Capability and Mechanism` の後半 |
+| `requirements` | `Requirements` |
+| `output_semantics` | `Output Semantics` |
+| `interface` | `Projected Circuits` の生テキスト |
+| `region_category` | 入力なし。`NULL`。 |
+| `comments` | **保存されない** |
+| `current_version` | 固定値 `1` |
+| `contributor` | `--contributor` |
+| `created_at` | インポート時刻 |
+| `updated_at` | インポート時刻 |
+
+注意: `BRANode.comments` はデータクラスへ読み込まれるが、現行 `write_to_age()` のプロパティ一覧に含まれない。このため、FRGの `Comments` は現在SQL・AGEのどちらにも永続化されない。
+
+### グラフ層: FRG由来エッジ
+
+| エッジラベル | 始点 → 終点 | シート列 | プロパティ・備考 |
+|---|---|---|---|
+| `SUBNODE` | `BRANode` → `BRANode` | `Subnodes` | `order` はカンマ区切りの並び順（1始まり）。 |
+| `PROJECTS_TO` | `BRANode` → node_idを持つノード | `Projected Circuits` | エッジプロパティなし。 |
+| `MAPS_TO_BIF` | Uniform `BRANode` → `BIFCircuit` | `Circuit ID` | 承認済みBIFに一致した場合。 |
+| `MAPS_TO_LOCAL` | Uniform `BRANode` → `LocalCircuit` | `Circuit ID` | 承認済みBIFに一致しない場合。 |
+
+`Circuit ID` は `U.`（Uniform）ノードでのみ受理される。その他のロールに指定された場合は警告を出し、エッジを作成しない。
+
+## 7. インポートログ
+
+`bradb_import_log` には次を保存する。
+
+| DBカラム名 | 値 |
+|---|---|
+| `project_key` | 登録したプロジェクトの内部キー |
+| `import_type` | `manual` |
+| `agent` | `--contributor` |
+| `source_path` | `--dir` |
+| `records_inserted` | FRGノード件数 |
+| `records_skipped` | `0` |
+| `notes` | スクリプト版、`project_kind`、実行時刻 |
+
+`records_inserted` は全テーブル・全グラフ要素の合計ではなく、現行実装ではFRGノード件数である。したがって `project_kind=bif` ではCircuitやConnectionを投入していても `0` になりうる。
