@@ -5,13 +5,13 @@
 
 ## 1. 全体像
 
-| BRAシート | PostgreSQL（SQL層） | Apache AGE（グラフ層） |
-|---|---|---|
-| Project | 直接投入なし | 直接投入なし |
-| References | `bradb_literature`, `bradb_project_literature` | なし |
-| Circuits | `bradb_local_circuits`（local / bif 共通のCircuitマスタ） | `LocalCircuit` または `BIFCircuit` |
-| Connections | なし | `PROJECTS`（Circuit間投射） |
-| FRG | `bradb_bra_node_history` | `BRANode`, `SUBNODE`, `PROJECTS_TO`, `MAPS_TO_BIF`, `MAPS_TO_LOCAL` |
+| BRAシート | PostgreSQL（SQL層） | Apache AGE（グラフ層）: Vertex | Apache AGE（グラフ層）: Edge |
+|---|---|---|---|
+| Project | 直接投入なし | なし | なし |
+| References | `bradb_literature`, `bradb_project_literature` | なし | なし |
+| Circuits | `bradb_local_circuits`（local / bif 共通のCircuitマスタ） | `LocalCircuit` または `BIFCircuit` | なし |
+| Connections | なし | なし | `PROJECTS`（Circuit間投射） |
+| FRG | `bradb_bra_node_history` | `BRANode`、参照先の `BIFCircuit` / `LocalCircuit` | `SUBNODE`, `PROJECTS_TO`, `MAPS_TO_BIF`, `MAPS_TO_LOCAL` |
 
 シート外のCLI引数などから、次のSQLテーブルにも書き込む。
 
