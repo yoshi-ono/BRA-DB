@@ -1,13 +1,13 @@
-pg_dump -C -d test_bra_db_v4 -U bra -f bra_db_v4_Create_20260726.sql
+pg_dump -C -d bra_db_v4_1 -U bra -f bra_db_v4_1_Create_20260811.sql
 
-vi bra_db_v4_Create_20260726.sql
-    test_bra_db_v4 -> bra_db_v4_1
+vi bra_db_v4_1_Create_20260811.sql
+    bra_db_v4_1 -> bra_db_v4_2
 
-sudo -u postgres psql -f bra_db_v4_Create_20260726.sql
+sudo -u postgres psql -f bra_db_v4_1_Create_20260811.sql
 
 
-psql -d bra_db_v4_1 -U bra -v ON_ERROR_STOP=1 <<'EOF'
+psql -d bra_db_v4_2 -U bra -v ON_ERROR_STOP=1 <<'EOF'
 BEGIN;
-\i bradb_migration_v4_to_v41.sql
+\i bradb_migration_v41_to_v42.sql
 ROLLBACK;   -- ← まず通るか確認。通ったら COMMIT に変えて本適用
 EOF
