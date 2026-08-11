@@ -1,7 +1,9 @@
-# BRA-DB 取り込み・出力 運用ガイド v1.0
+# BRA-DB 取り込み・出力 運用ガイド v1.1
 
 作成: 2026-08-05 / 山川
-対象バージョン: `bradb_ddl_v4.sql` + `bradb_migration_v4_to_v41.sql` / `import_bra_project.py` v3.1 / `export_bra_nodes.py` v0.4
+対象バージョン: `bradb_ddl_v4.sql` + `bradb_migration_v4_to_v41.sql` + `bradb_migration_v41_to_v42.sql` / `import_bra_project.py` v3.2 / `export_bra_nodes.py` v0.5
+
+**v1.1 での変更**: WholeBIF-RDB を利用しないことが確定したため、取り込んだ全データを BRA-DB 内に保持する方式へ変更しました（§2.7・§3.7・§4.5）。
 
 ---
 
@@ -120,6 +122,21 @@ DDL v4 が定めている通りです。
 
 v3.1 で AGE層のCircuitに `names` / `region` / `layer` / `circuit_kind` / 認可フラグを追加しました。これにより**可視化がグラフ層だけで完結**します（従来は領野名が引けませんでした）。
 
+### 2.7 データ保持の方針（v4.2）
+
+WholeBIF-RDB を利用しないことが確定したため、**取り込んだデータは BRA-DB 内に保持**します。
+
+v1.0 の「WholeBIF-RDB由来CircuitはIDのみ参照し二重管理しない」は、データが WholeBIF-RDB に権威的に存在することが前提でした。**その前提が消滅したため、BRA-DB 自身が持つ必要があります。**
+
+| テーブル | 役割 |
+|---|---|
+| `bradb_connections` | Connection の属性。**SQL層が属性の正** |
+| `bradb_source_rows` | 取り込み元シートの**原本行アーカイブ**。解釈しなかった列も保持 |
+
+`bradb_source_rows` は生きているデータの複製ではなく不変のアーカイブで、`bradb_import_log` と同じトレーサビリティのカテゴリです。常時同期の対象がないため、v3.0 決定③（AGE/SQL間の二重化回避）には抵触しません。
+
+**原本行を持つ利点は2つ**あります。5シート形式への忠実な復元ができること、そして**後から正規化列を追加する際に再取り込みが不要**になることです（`UPDATE ... FROM bradb_source_rows` で埋められます）。
+
 ### 2.6 エッジ種別
 
 | エッジ | 始点 → 終点 | 由来 |
@@ -129,6 +146,8 @@ v3.1 で AGE層のCircuitに `names` / `region` / `layer` / `circuit_kind` / 認
 | `MAPS_TO_BIF` | BRANode → BIFCircuit | 承認済みBIFへの対応 |
 | `MAPS_TO_LOCAL` | BRANode → LocalCircuit | 未承認Circuitへの対応（import v3.0で追加） |
 | **`PROJECTS`** | **Circuit → Circuit** | **Connectionsシート由来の神経投射（import v3.1で追加）** |
+
+`PROJECTS` エッジは v3.2 で最小限に削減されました。属性は `bradb_connections` が正で、AGE 層は `project_id` / `connection_key` / `derived_flow` / `approval_status` のみを持ちます（SQLとAGEに同じ属性を持たせないため）。
 
 `PROJECTS` は他と性質が異なり、**BRANodeを経由しません**。BIFのみプロジェクトではこれが出力の本体になります。全 `PROJECTS` エッジに `project_id` が刻まれており、整合性照合と `--replace` の削除範囲決定に使われます。
 
