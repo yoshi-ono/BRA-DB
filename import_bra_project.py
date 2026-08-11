@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.1
+BRA-DB インポートスクリプト v3.2
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,17 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.2 (2026-08-05): WholeBIF-RDB廃止に伴うデータ保持の見直し（機能追加）
+        - 取り込み元シートの原本行を bradb_source_rows に保存。
+          解釈しなかった列（Connections 42列中31列、FRG 65列中57列）も失わない。
+          5シート形式への復元と、後からの列追加（再取り込み不要）を可能にする。
+        - Connection の属性を bradb_connections（SQL層）に保存。
+          Circuit と同じく「SQL層が属性の正、AGE層は構造と最小限」とする。
+        - Connectionsシートから Notation of sCID/rCID in Literature を採取。
+          relation はCircuit IDと論文記載名の粒度関係を表すため、記載名が無いと
+          関係の片側しか残らない。ROSETTAが必要とする論文上の領野名でもある。
+        - AGE の PROJECTS エッジを最小限に削減（project_id / connection_key /
+          derived_flow / approval_status）。SQLとAGEに同じ属性を持たせない。
     v3.1 (2026-07-20): Connections取り込み・BIFのみプロジェクト・認可フラグ（機能追加＋不具合修正）
   1. Connectionsシートの取り込みを実装（付録E の列定義に準拠）。
      Circuit間の投射を PROJECTS エッジとしてAGEに書き込む。
@@ -207,7 +218,11 @@ CON_COLUMN_MATCHERS = [
     ("s_relation",    ("scid relation", "sender relation")),
     ("receiver",      ("receiver circuit",)),
     ("r_relation",    ("rcid relation", "receiver relation")),
+    ("s_notation",    ("notation of scid", "notation of sender")),
+    ("r_notation",    ("notation of rcid", "notation of receiver")),
+    ("size",          ("size",)),
     ("reference_id",  ("reference id",)),
+    ("in_depth",      ("in-depth literature", "in depth literature")),
     ("taxon",         ("taxon",)),
     ("measurement",   ("measurement method",)),
     ("pointers_lit",  ("pointers on literature",)),
@@ -217,9 +232,10 @@ CON_COLUMN_MATCHERS = [
 ]
 # フォールバック（ヘッダーが無い/壊れている場合のみ使用）
 CON_FALLBACK = {
-    "sender": 0, "s_relation": 1, "receiver": 3, "r_relation": 4,
-    "reference_id": 8, "taxon": 9, "measurement": 10,
-    "pointers_lit": 11, "pointers_fig": 12, "comments": 7, "contributor": 30,
+    "sender": 0, "s_relation": 1, "s_notation": 2,
+    "receiver": 3, "r_relation": 4, "r_notation": 5,
+    "size": 6, "comments": 7, "reference_id": 8, "taxon": 9, "measurement": 10,
+    "pointers_lit": 11, "pointers_fig": 12, "in_depth": 13, "contributor": 30,
 }
 
 # Relation記号（オントロジー 4.2.3・粒度関係）
@@ -328,6 +344,12 @@ class ConnectionData:
     reference_id: Optional[str] = None
     sender_relation: Optional[str] = None
     receiver_relation: Optional[str] = None
+    sender_notation: Optional[str] = None      # 論文上の送信側回路名（ROSETTA対応付け元）
+    receiver_notation: Optional[str] = None
+    size: Optional[str] = None
+    in_depth_literature: Optional[str] = None
+    source_row_no: Optional[int] = None        # bradb_source_rows へのひも付け
+    connection_key: Optional[int] = None       # SQL INSERT 後に設定。AGEエッジの結合キー
     taxon: Optional[str] = None
     measurement_method: Optional[str] = None
     pointers_on_literature: Optional[str] = None
@@ -360,6 +382,7 @@ class ProjectBundle:
     bif_circuit_ids: list = field(default_factory=list)  # MAPS_TO_BIF先のCircuitID群
     local_circuits: list = field(default_factory=list)   # LocalCircuitData[]（local/bif両方）
     connections: list = field(default_factory=list)      # ConnectionData[]
+    source_rows: list = field(default_factory=list)      # {sheet, row_no, data}[]
     literatures: list = field(default_factory=list)      # LiteratureData[]
 
 
@@ -451,6 +474,14 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     nodes, edges, bif_circuit_ids = _load_frg_csv(frg_path, project_id,
                                                   meta.frg_review_endline)
 
+    # v3.2: 全シートの原本行を保持する（解釈しなかった列も失わない）
+    source_rows = []
+    for sheet, path in (("project", meta_path), ("references", ref_path),
+                        ("circuits", cir_path), ("connections", con_path),
+                        ("frg", frg_path)):
+        if os.path.exists(path):
+            source_rows.extend(_read_source_rows(path, sheet))
+
     if nodes:
         project.root_node_id = nodes[0].node_id
 
@@ -464,7 +495,7 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
         project=project, nodes=nodes, edges=edges,
         bif_circuit_ids=bif_circuit_ids,
         local_circuits=local_circuits, connections=connections,
-        literatures=literatures,
+        literatures=literatures, source_rows=source_rows,
     )
 
 
@@ -725,6 +756,44 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
     return local_circuits
 
 
+def _read_source_rows(filepath: str, sheet: str) -> list:
+    """シートの全内容を原本として読み取る。取り込みが解釈しない列も保持する。
+
+    格納形式:
+      row_no = 0 : {"__columns__": [データキー...], "__header__": [元のヘッダー文字列...]}
+                   jsonbオブジェクトはキー順序を保存しないため、列順は配列で持つ。
+                   空欄や同名のヘッダーはデータキーとして使えないため補正するが、
+                   復元時に元の見出しへ戻せるよう原文も併せて保持する。
+      row_no >= 1: {"データキー": "値", ...}
+                   同名列は "列名__2"、空欄列は "__colN" のように補正する。
+    末尾の完全な空行は復元時のノイズになるため落とす。
+    """
+    rows = []
+    with open(filepath, encoding="utf-8") as f:
+        raw_rows = list(csv.reader(f))
+    if not raw_rows:
+        return rows
+    while raw_rows and not any((c or "").strip() for c in raw_rows[-1]):
+        raw_rows.pop()
+    if not raw_rows:
+        return rows
+
+    header, seen, cols = raw_rows[0], {}, []
+    for i, name in enumerate(header):
+        key = (name or "").strip() or f"__col{i+1}"
+        seen[key] = seen.get(key, 0) + 1
+        cols.append(key if seen[key] == 1 else f"{key}__{seen[key]}")
+    rows.append({"sheet": sheet, "row_no": 0,
+                 "data": {"__columns__": cols,
+                          "__header__": [(c or "") for c in header]}})
+
+    for n, row in enumerate(raw_rows[1:], start=1):
+        rows.append({"sheet": sheet, "row_no": n,
+                     "data": {c: (row[i] if i < len(row) else "") for i, c in enumerate(cols)}})
+    logger.info(f"原本行を保持: {sheet} {len(rows) - 1}行 x {len(cols)}列")
+    return rows
+
+
 def _normalize_relation(raw: str) -> Optional[str]:
     """Relation記号を正規化する。スプレッドシート由来の先頭アポストロフィを除去する。"""
     s = (raw or "").strip().lstrip("'")
@@ -793,7 +862,8 @@ def _resolve_connection_columns(header: list) -> dict:
             )
     logger.info(f"Connections列マップ: "
                 + ", ".join(f"{k}={resolved[k]}" for k in
-                            ("sender","s_relation","receiver","r_relation","reference_id","comments")))
+                            ("sender","s_relation","s_notation","receiver","r_relation",
+                             "r_notation","reference_id","comments")))
     return resolved
 
 
@@ -829,9 +899,14 @@ def _load_connections_csv(filepath: str, contributor: str,
             connections.append(ConnectionData(
                 sender_circuit_id=sender,
                 receiver_circuit_id=receiver,
+                source_row_no=i + 1,
                 reference_id=_blank_if_placeholder(_safe_get(row, col["reference_id"])),
                 sender_relation=_normalize_relation(_safe_get(row, col["s_relation"])),
                 receiver_relation=_normalize_relation(_safe_get(row, col["r_relation"])),
+                sender_notation=_blank_if_placeholder(_safe_get(row, col["s_notation"])),
+                receiver_notation=_blank_if_placeholder(_safe_get(row, col["r_notation"])),
+                size=_blank_if_placeholder(_safe_get(row, col["size"])),
+                in_depth_literature=_blank_if_placeholder(_safe_get(row, col["in_depth"])),
                 taxon=_blank_if_placeholder(_safe_get(row, col["taxon"])),
                 measurement_method=_safe_get(row, col["measurement"]) or None,
                 pointers_on_literature=_safe_get(row, col["pointers_lit"]) or None,
@@ -1316,6 +1391,51 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
         """, (project_key, p.contributor, lit.literature_id))
     logger.info(f"bradb_literature INSERT完了: {len(bundle.literatures)}件")
 
+    # --- v3.2: 取り込み元シートの原本行 ---
+    for sr in bundle.source_rows:
+        cur.execute("""
+            INSERT INTO bradb_source_rows (project_key, sheet, row_no, data)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (project_key, sheet, row_no) DO NOTHING
+        """, (project_key, sr["sheet"], sr["row_no"],
+              json.dumps(sr["data"], ensure_ascii=False)))
+    if bundle.source_rows:
+        sheets = sorted({sr["sheet"] for sr in bundle.source_rows})
+        logger.info(f"bradb_source_rows INSERT完了: {len(bundle.source_rows)}行 "
+                    f"({', '.join(sheets)})")
+
+    # --- v3.2: Connection の属性（SQL層が属性の正） ---
+    for cn in bundle.connections:
+        cur.execute("""
+            INSERT INTO bradb_connections (
+                project_key, source_row_no,
+                sender_circuit_id, receiver_circuit_id,
+                sender_relation, receiver_relation,
+                sender_notation, receiver_notation,
+                reference_id, taxon, measurement_method,
+                pointers_on_literature, pointers_on_figure, in_depth_literature,
+                size, comments, derived_flow,
+                approval_status, approval_source, verified_at, contributor
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                      %s, %s, %s, %s, %s, %s, %s)
+            RETURNING connection_key
+        """, (
+            project_key, cn.source_row_no,
+            cn.sender_circuit_id, cn.receiver_circuit_id,
+            cn.sender_relation, cn.receiver_relation,
+            cn.sender_notation, cn.receiver_notation,
+            cn.reference_id, cn.taxon, cn.measurement_method,
+            cn.pointers_on_literature, cn.pointers_on_figure, cn.in_depth_literature,
+            cn.size, cn.comments, cn.derived_flow,
+            cn.approval_status, cn.approval_source, cn.verified_at,
+            cn.contributor or p.contributor,
+        ))
+        cn.connection_key = cur.fetchone()["connection_key"]
+    if bundle.connections:
+        n_notation = sum(1 for c in bundle.connections if c.sender_notation)
+        logger.info(f"bradb_connections INSERT完了: {len(bundle.connections)}件"
+                    f"（論文表記あり {n_notation}件）")
+
     return project_key
 
 
@@ -1464,18 +1584,14 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
     for cn in bundle.connections:
         s_key = _cypher_value(cn.sender_circuit_id)
         r_key = _cypher_value(cn.receiver_circuit_id)
+        # v3.2: 属性は bradb_connections（SQL層）が正。
+        # AGE層は構造と、描画・探索に要る最小限のみを持つ。
+        # SQLとAGEに同じ属性を持たせない（v3.0 決定③の趣旨）。
         props = _cypher_props({
-            "project_id":         bundle.project.project_id,  # 整合性照合・削除の基準（常に付与）
-            "sender_relation":    cn.sender_relation,
-            "receiver_relation":  cn.receiver_relation,
-            "reference_id":       cn.reference_id,
-            "taxon":              cn.taxon,
-            "measurement_method": cn.measurement_method,
-            "comments":           cn.comments,
-            "derived_flow":       cn.derived_flow,
-            "approval_status":    cn.approval_status,
-            "approval_source":    cn.approval_source,
-            "created_at":         now,
+            "project_id":      bundle.project.project_id,  # スコープ絞り込み・削除範囲
+            "connection_key":  cn.connection_key,          # bradb_connections への結合キー
+            "derived_flow":    cn.derived_flow,            # 可視化のFF/FB色分け
+            "approval_status": cn.approval_status,         # グラフ探索時の絞り込み
         })
         cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
@@ -1576,7 +1692,7 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
         ) VALUES (%s, 'manual', %s, %s, %s, 0, %s)
     """, (
         project_key, bundle.project.contributor, source_path, records_inserted,
-        f"Imported via import_bra_project.py v3.1 "
+        f"Imported via import_bra_project.py v3.2 "
         f"(project_kind={bundle.project.project_kind}) at {datetime.now().isoformat()}"
     ))
     logger.info("import_log記録完了")
@@ -1600,15 +1716,12 @@ def _count_existing(cur, project_id: str) -> tuple:
         (project_id,)
     )
     n_circuits = cur.fetchone()["cnt"]
-    pid_lit = _cypher_value(project_id)
-    cur.execute(f"""
-        SELECT cnt::text::int AS cnt
-        FROM cypher('bradb_graph', $$
-            MATCH ()-[e:PROJECTS]->()
-            WHERE e.project_id = {pid_lit}
-            RETURN count(e)
-        $$) AS (cnt agtype)
-    """)
+    # v3.2: Connectionの正はSQL層（bradb_connections）
+    cur.execute("""
+        SELECT COUNT(*) AS cnt FROM bradb_connections c
+        JOIN bradb_projects p USING (project_key)
+        WHERE p.project_id = %s
+    """, (project_id,))
     n_conn = cur.fetchone()["cnt"]
     return n_circuits, n_conn
 
@@ -1688,7 +1801,8 @@ def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = Fals
     """)
 
     # --- SQL層（子テーブルから順に）---
-    for table in ("bradb_import_log", "bradb_bra_node_history", "bradb_project_literature"):
+    for table in ("bradb_import_log", "bradb_bra_node_history", "bradb_project_literature",
+                  "bradb_connections", "bradb_source_rows"):
         cur.execute(f"DELETE FROM {table} WHERE project_key = %s", (project_key,))
     cur.execute("DELETE FROM bradb_local_circuits WHERE approval_source = %s", (pid,))
     cur.execute("DELETE FROM bradb_projects WHERE project_key = %s", (project_key,))
@@ -1781,11 +1895,38 @@ def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> boo
             $$) AS (cnt agtype)
         """)
         age_conn = cur.fetchone()["cnt"]
-        logger.info(f"Connection照合: 期待={expected_conn}, AGE PROJECTS={age_conn}")
+        cur.execute("""
+            SELECT COUNT(*) AS cnt FROM bradb_connections c
+            JOIN bradb_projects p USING (project_key)
+            WHERE p.project_id = %s
+        """, (bundle.project.project_id,))
+        sql_conn = cur.fetchone()["cnt"]
+        logger.info(f"Connection照合: 期待={expected_conn}, "
+                    f"SQL={sql_conn}, AGE PROJECTS={age_conn}")
+        if sql_conn != expected_conn:
+            logger.error(
+                f"整合性チェック失敗（Connection/SQL）: 期待={expected_conn}, SQL={sql_conn}"
+            )
+            ok = False
         if age_conn != expected_conn:
             logger.error(
-                f"整合性チェック失敗（Connection）: 期待={expected_conn}, AGE={age_conn}。"
+                f"整合性チェック失敗（Connection/AGE）: 期待={expected_conn}, AGE={age_conn}。"
                 "Sender/ReceiverのCircuit頂点が未作成だとエッジが作られません"
+            )
+            ok = False
+
+    # --- 原本行: シートごとの保持件数を記録する ---
+    if bundle.source_rows:
+        cur.execute("""
+            SELECT COUNT(*) AS cnt FROM bradb_source_rows s
+            JOIN bradb_projects p USING (project_key)
+            WHERE p.project_id = %s
+        """, (bundle.project.project_id,))
+        sql_rows = cur.fetchone()["cnt"]
+        logger.info(f"原本行照合: 期待={len(bundle.source_rows)}, SQL={sql_rows}")
+        if sql_rows != len(bundle.source_rows):
+            logger.error(
+                f"整合性チェック失敗（原本行）: 期待={len(bundle.source_rows)}, SQL={sql_rows}"
             )
             ok = False
 
