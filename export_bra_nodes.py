@@ -1,6 +1,6 @@
 """
 export_bra_nodes.py
-BRA-DB 全BRA Node 出力・完備性検証プログラム v0.4
+BRA-DB 全BRA Node 出力・完備性検証プログラム v0.5
 
 目的:
     import_bra_project.py の逆向き処理。BRA-DB（PostgreSQL + Apache AGE）から
@@ -19,6 +19,7 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.4
     - BIF器官（単層）: 本版では未実装（別途）
 
 リストモード（起点を選ぶためのカタログ出力）:
+    - --format bra_sheets : 取り込み元と同じ5シート構成へ復元（原本行から）
     - --list projects : project_id + project_kind + roi_label + tlf + ノード件数
     - --list nodes    : node_id + project_id + node_role + capability（既定=Requirementのみ / --all_roles で全種）
 
@@ -40,6 +41,14 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.4
     - import_bra_project.py v3.1 / bradb_ddl_v4.sql + bradb_migration_v4_to_v41.sql を前提とする。
 
 変更履歴:
+    v0.5 (2026-08-05): v4.2スキーマ追随・BRAシート復元（機能追加）
+        - Connection を SQL層（bradb_connections）から読む。
+          v3.2 で属性の正がSQL層に移り、AGEのPROJECTSエッジは最小限になったため。
+          論文上の回路名（sender_notation / receiver_notation）を出力に含む。
+        - --format bra_sheets を追加。bradb_source_rows の原本行から
+          取り込み元と同じ5シート構成（project/references/circuits/connections/frg）
+          を復元する。取り込みが解釈しなかった列も含めて復元される。
+        - 完備性レポートに原本行の保持状況を追加。
     v0.4 (2026-08-05): v4.1スキーマ追随（機能追加）
         - PROJECTS エッジ（Circuit間の投射・Connection）のエクスポートを追加。
           BIFのみプロジェクト（project_kind='bif'）では、これが出力の本体となる。
@@ -119,13 +128,22 @@ CIRCUIT_COLS = [
 # 後方互換のための別名（v0.3以前の呼称）
 LOCAL_CIRCUIT_COLS = CIRCUIT_COLS
 
-# PROJECTS エッジ（Connectionsシート由来）のプロパティ。
+# bradb_connections の出力列（v4.2）。
+CONNECTION_COLS = [
+    "sender_circuit_id", "receiver_circuit_id",
+    "sender_relation", "receiver_relation",
+    "sender_notation", "receiver_notation",
+    "reference_id", "taxon", "measurement_method",
+    "pointers_on_literature", "pointers_on_figure", "in_depth_literature",
+    "size", "comments", "derived_flow",
+    "approval_status", "approval_source", "source_row_no",
+]
+
+# AGE の PROJECTS エッジが保持する最小限のプロパティ（構造探索用）。
 # sender/receiver relation は投射の向きではなく、Circuit IDと文献記載回路名との
 # 粒度関係（オントロジー 4.2.3）。向きは derived_flow（Comments列由来）に入る。
 PROJECTS_EDGE_PROPS = [
-    "sender_relation", "receiver_relation", "reference_id", "taxon",
-    "measurement_method", "comments", "derived_flow",
-    "approval_status", "approval_source",
+    "connection_key", "derived_flow", "approval_status",
 ]
 
 
@@ -290,34 +308,84 @@ def export_edges(cur, project_id: str) -> list:
 
 
 def export_projects_edges(cur, project_id: str) -> list:
-    """PROJECTS（Circuit → Circuit の投射・Connectionsシート由来）を取得する。
+    """Connection（Circuit間の投射）を SQL層 bradb_connections から取得する。
 
-    import v3.1 が各エッジに project_id を刻んでいるため、それで絞り込む。
-    BRANode起点の辺とは独立しており、BIFのみプロジェクトではこれが出力の本体となる。
-    プロパティ名は予約語を含まないが、ドット参照の互換性問題を避けるため
-    ブラケット参照（r['key']）で取得する（v0.3aの order と同じ理由）。
+    v0.5: import v3.2 で属性の正がSQL層へ移った（AGEのPROJECTSエッジは
+    project_id / connection_key / derived_flow / approval_status のみ）。
+    したがって属性はSQLから読む。AGEは構造探索の用途に限る。
     """
-    lit = _cypher_value(project_id)
-    ret = ", ".join(f"r['{k}']" for k in PROJECTS_EDGE_PROPS)
-    as_cols = ", ".join(f"{k} agtype" for k in PROJECTS_EDGE_PROPS)
+    cols = ", ".join(CONNECTION_COLS)
     cur.execute(f"""
-        SELECT * FROM cypher('{GRAPH_NAME}', $$
-            MATCH (a)-[r:PROJECTS]->(b)
-            WHERE r.project_id = {lit}
-            RETURN a.circuit_id, b.circuit_id, {ret}
-        $$) AS (from_circuit agtype, to_circuit agtype, {as_cols})
-    """)
+        SELECT {cols}
+        FROM bradb_connections c
+        JOIN bradb_projects p USING (project_key)
+        WHERE p.project_id = %s
+        ORDER BY c.source_row_no NULLS LAST, c.connection_key
+    """, (project_id,))
     out = []
-    for row in cur.fetchall():
-        rec = {
-            "edge_type": "PROJECTS",
-            "from": agt(row["from_circuit"]),
-            "to": agt(row["to_circuit"]),
-        }
-        rec.update({k: agt(row[k]) for k in PROJECTS_EDGE_PROPS})
+    for r in cur.fetchall():
+        rec = {"edge_type": "PROJECTS",
+               "from": r["sender_circuit_id"], "to": r["receiver_circuit_id"]}
+        rec.update({c: r[c] for c in CONNECTION_COLS})
         out.append(rec)
-    logger.info("PROJECTS（Connection）: %d件", len(out))
+    logger.info("Connection（bradb_connections）: %d件", len(out))
     return out
+
+
+def export_source_rows(cur, project_id: str) -> dict:
+    """取り込み元シートの原本行を bradb_source_rows から取得する。
+
+    戻り値: {sheet: {"columns": [列名...], "rows": [[値...], ...]}}
+    row_no=0 のレコードが列順を保持しているため、それを基準に復元する。
+    """
+    cur.execute("""
+        SELECT s.sheet, s.row_no, s.data
+        FROM bradb_source_rows s
+        JOIN bradb_projects p USING (project_key)
+        WHERE p.project_id = %s
+        ORDER BY s.sheet, s.row_no
+    """, (project_id,))
+    sheets = {}
+    for r in cur.fetchall():
+        sheet, row_no, data = r["sheet"], r["row_no"], r["data"]
+        if isinstance(data, str):
+            data = json.loads(data)
+        entry = sheets.setdefault(sheet, {"columns": [], "header": [], "rows": []})
+        if row_no == 0:
+            entry["columns"] = data.get("__columns__", [])
+            # 空欄・重複ヘッダーはデータキーとして補正されているため、
+            # 書き出しには原文（__header__）を使う。無い場合はキーで代用する。
+            entry["header"] = data.get("__header__") or entry["columns"]
+        else:
+            cols = entry["columns"]
+            entry["rows"].append([data.get(c, "") for c in cols] if cols
+                                 else list(data.values()))
+    if sheets:
+        logger.info("原本行: %s",
+                    ", ".join(f"{k}={len(v['rows'])}行" for k, v in sorted(sheets.items())))
+    return sheets
+
+
+def write_bra_sheets(outdir, project_id, sheets: dict) -> None:
+    """原本行から取り込み元と同じ5シート構成のCSVを復元する。"""
+    os.makedirs(outdir, exist_ok=True)
+    if not sheets:
+        logger.warning("原本行がありません。--format bra_sheets での復元はできません "
+                       "（import v3.2 より前に取り込まれた可能性）")
+        return
+    for sheet in ("project", "references", "circuits", "connections", "frg"):
+        entry = sheets.get(sheet)
+        if not entry:
+            logger.warning("シート '%s' の原本行がありません（スキップ）", sheet)
+            continue
+        path = os.path.join(outdir, f"{_safe_name(project_id)}_{sheet}.csv")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f)
+            header = entry.get("header") or entry["columns"]
+            if header:
+                w.writerow(header)
+            w.writerows(entry["rows"])
+        logger.info("復元: %s (%d行)", path, len(entry["rows"]))
 
 
 def export_local_circuits(cur, circuit_ids=None) -> list:
@@ -429,8 +497,10 @@ def list_nodes(cur, project_id=None, all_roles=False) -> list:
 
 def build_completeness_report(cur, project_id, nodes, edges, bif, local,
                               scope="project", subtree_root=None,
-                              project_kind="bra", projects_edges=None) -> dict:
+                              project_kind="bra", projects_edges=None,
+                              source_sheets=None) -> dict:
     projects_edges = projects_edges or []
+    source_sheets = source_sheets or {}
     edge_counts = {}
     for e in edges:
         edge_counts[e["edge_type"]] = edge_counts.get(e["edge_type"], 0) + 1
@@ -452,6 +522,7 @@ def build_completeness_report(cur, project_id, nodes, edges, bif, local,
         "local_circuit_count": len(local),      # WholeBIF未登録＝Local（待機状態）
         "attr_null_counts": null_counts,
         "projects_edge_count": len(projects_edges),
+        "source_row_counts": {k: len(v["rows"]) for k, v in sorted(source_sheets.items())},
         "warnings": [],
     }
 
@@ -475,7 +546,11 @@ def build_completeness_report(cur, project_id, nodes, edges, bif, local,
                     "出力の本体はCircuitとPROJECTSエッジ。")
             if not projects_edges:
                 report["warnings"].append(
-                    "PROJECTSエッジが0件です。Connectionsシートが取り込まれていない可能性があります。")
+                    "Connectionが0件です。Connectionsシートが取り込まれていない可能性があります。")
+        if not source_sheets:
+            report["warnings"].append(
+                "原本行（bradb_source_rows）がありません。--format bra_sheets での復元はできません"
+                "（import v3.2 より前に取り込まれた可能性）。--replace での再取り込みで解消します。")
     else:  # subtree
         report["node_count_age"] = None
         report["node_count_sql_history"] = None
@@ -508,7 +583,10 @@ def print_report(report: dict) -> None:
                 report["project_id"], report.get("project_kind", "bra"),
                 report["scope"], tail)
     if report.get("projects_edge_count"):
-        logger.info("Connection（PROJECTS）: %d件", report["projects_edge_count"])
+        logger.info("Connection: %d件", report["projects_edge_count"])
+    if report.get("source_row_counts"):
+        logger.info("原本行: %s", ", ".join(
+            f"{k}={v}行" for k, v in report["source_row_counts"].items()))
     if report["scope"] in ("project", "all"):
         logger.info("BRANode 件数  AGE=%s / 出力=%s / SQL履歴=%s → 一致: %s",
                     report["node_count_age"], report["node_count_exported"],
@@ -635,16 +713,23 @@ def export_one(cur, project_id, outdir, fmt, verify_only, subtree_root=None) -> 
     else:
         circuits = bif + local
 
+    source_sheets = export_source_rows(cur, project_id)
+
     report = build_completeness_report(cur, project_id, nodes, edges, bif, local,
                                        scope=scope, subtree_root=subtree_root,
                                        project_kind=project_kind,
-                                       projects_edges=projects_edges)
+                                       projects_edges=projects_edges,
+                                       source_sheets=source_sheets)
     print_report(report)
 
     if not verify_only:
         tag = project_id if not subtree_root else f"{project_id}__{subtree_root}"
-        write_outputs(outdir, tag, nodes, edges, circuits, report, fmt,
-                      projects_edges=projects_edges)
+        if fmt == "bra_sheets":
+            # 取り込み元と同じ5シート構成へ復元する
+            write_bra_sheets(os.path.join(outdir, _safe_name(tag)), project_id, source_sheets)
+        else:
+            write_outputs(outdir, tag, nodes, edges, circuits, report, fmt,
+                          projects_edges=projects_edges)
     return report
 
 
@@ -668,7 +753,7 @@ def main():
                         help="[--list nodes] 全node_roleを出力（既定はRequirementのみ）")
 
     parser.add_argument("--out", default="./export", help="出力ディレクトリ（デフォルト: ./export）")
-    parser.add_argument("--format", choices=["csv", "json"], default="csv", help="出力形式")
+    parser.add_argument("--format", choices=["csv", "json", "bra_sheets"], default="csv", help="出力形式")
     parser.add_argument("--verify_only", action="store_true",
                         help="[エクスポート] 完備性レポートのみ（ファイル出力なし）")
 
