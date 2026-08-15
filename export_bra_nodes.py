@@ -1,6 +1,6 @@
 """
 export_bra_nodes.py
-BRA-DB 全BRA Node 出力・完備性検証プログラム v0.5
+BRA-DB 全BRA Node 出力・完備性検証プログラム v0.6
 
 目的:
     import_bra_project.py の逆向き処理。BRA-DB（PostgreSQL + Apache AGE）から
@@ -41,6 +41,13 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.5
     - import_bra_project.py v3.1 / bradb_ddl_v4.sql + bradb_migration_v4_to_v41.sql を前提とする。
 
 変更履歴:
+    v0.6 (2026-08-15): データ領域の一本化に追随（設計変更）
+        - BRANode を SQL層（bradb_bra_nodes）から読む。
+          import v3.4 で属性の正がSQLへ移り、AGEは構造探索用の最小限になった。
+        - --format bra_sheets を、本体テーブルからの再構成に変更。
+          v0.5 は bradb_source_rows（取り込み時点の原本）から復元していたため、
+          取り込み後の編集が反映されなかった。本体テーブルの明示列と extra JSONB を
+          bradb_projects.sheet_headers の列順に沿って組み直す。
     v0.5 (2026-08-05): v4.2スキーマ追随・BRAシート復元（機能追加）
         - Connection を SQL層（bradb_connections）から読む。
           v3.2 で属性の正がSQL層に移り、AGEのPROJECTSエッジは最小限になったため。
@@ -221,37 +228,52 @@ def _node_rows(cur, cypher_body: str) -> list:
 
 
 def export_nodes_by_project(cur, project_id: str) -> list:
-    """AGEグラフ層から当該プロジェクトの全BRANodeを属性つきで取得する（Projectセレクタ）。"""
-    lit = _cypher_value(project_id)
-    ret = ", ".join(f"n.{c}" for c in BRANODE_PROPS)
-    as_cols = ", ".join(f"{c} agtype" for c in BRANODE_PROPS)
-    nodes = _node_rows(cur, f"""
-        SELECT * FROM cypher('{GRAPH_NAME}', $$
-            MATCH (n:BRANode {{project_id: {lit}}})
-            RETURN {ret}
-        $$) AS ({as_cols})
-    """)
-    for n in nodes:
-        n["project_id"] = project_id
-    return nodes
+    """当該プロジェクトの全BRANodeを属性つきで取得する（Projectセレクタ）。
+
+    v0.6: import v3.4 で属性の正が SQL層（bradb_bra_nodes）へ移ったため、
+    AGEではなくこちらを読む。AGE層は node_id / project_id / node_role のみを持ち、
+    構造探索（SUBNODE等）に用いる。
+    """
+    cur.execute("""
+        SELECT n.node_id, p.project_id, n.node_role, n.capability, n.requirements,
+               n.output_semantics, n.interface, n.implementation, n.region_category,
+               n.circuit_id, n.comments, n.current_version, n.contributor,
+               n.source_row_no
+        FROM bradb_bra_nodes n JOIN bradb_projects p USING (project_key)
+        WHERE p.project_id = %s
+        ORDER BY n.source_row_no NULLS LAST, n.node_id
+    """, (project_id,))
+    return [dict(r) for r in cur.fetchall()]
 
 
 def export_nodes_by_subtree(cur, project_id: str, root_node_id: str) -> list:
-    """FRGのSUBNODE階層で root 配下（root含む）のBRANodeを取得（プロジェクト境界内）（FRG部分木セレクタ）。"""
+    """FRGのSUBNODE階層で root 配下（root含む）のBRANodeを取得（FRG部分木セレクタ）。
+
+    v0.6: 階層の絞り込みはAGE（構造）で行い、属性はSQL層から引く。
+    """
     plit = _cypher_value(project_id)
     rlit = _cypher_value(root_node_id)
-    ret = ", ".join(f"n.{c}" for c in BRANODE_PROPS)
-    as_cols = ", ".join(f"{c} agtype" for c in BRANODE_PROPS)
-    nodes = _node_rows(cur, f"""
+    cur.execute(f"""
         SELECT * FROM cypher('{GRAPH_NAME}', $$
-            MATCH (root:BRANode {{project_id: {plit}, node_id: {rlit}}})-[:SUBNODE*0..]->(n:BRANode)
-            WHERE n.project_id = {plit}
-            RETURN DISTINCT {ret}
-        $$) AS ({as_cols})
+            MATCH (root:BRANode {{project_id: {plit}, node_id: {rlit}}})
+            OPTIONAL MATCH (root)-[:SUBNODE*0..]->(n:BRANode)
+            RETURN n.node_id
+        $$) AS (node_id agtype)
     """)
-    for n in nodes:
-        n["project_id"] = project_id
-    return nodes
+    ids = [agt(r["node_id"]) for r in cur.fetchall()]
+    ids = [i for i in ids if i]
+    if not ids:
+        return []
+    cur.execute("""
+        SELECT n.node_id, p.project_id, n.node_role, n.capability, n.requirements,
+               n.output_semantics, n.interface, n.implementation, n.region_category,
+               n.circuit_id, n.comments, n.current_version, n.contributor,
+               n.source_row_no
+        FROM bradb_bra_nodes n JOIN bradb_projects p USING (project_key)
+        WHERE p.project_id = %s AND n.node_id = ANY(%s)
+        ORDER BY n.source_row_no NULLS LAST, n.node_id
+    """, (project_id, ids))
+    return [dict(r) for r in cur.fetchall()]
 
 
 def export_edges(cur, project_id: str) -> list:
@@ -330,6 +352,94 @@ def export_projects_edges(cur, project_id: str) -> list:
         out.append(rec)
     logger.info("Connection（bradb_connections）: %d件", len(out))
     return out
+
+
+def export_bra_sheets_data(cur, project_id: str) -> dict:
+    """本体テーブルからBRAシートを再構成するためのデータを集める。
+
+    v0.6: 取り込み時点の原本（旧 bradb_source_rows）ではなく、
+    現在の本体テーブルから組み立てる。編集が反映されるようにするため。
+
+    戻り値: {sheet: {"columns": [列名...], "rows": [[値...], ...]}}
+    """
+    cur.execute("""
+        SELECT project_key, sheet_headers, sheet_meta
+        FROM bradb_projects WHERE project_id = %s
+    """, (project_id,))
+    prow = cur.fetchone()
+    if prow is None:
+        return {}
+    project_key = prow["project_key"]
+    headers = prow["sheet_headers"] or {}
+    if isinstance(headers, str):
+        headers = json.loads(headers)
+    if not headers:
+        logger.warning("sheet_headers がありません。--format bra_sheets での復元はできません "
+                       "（import v3.4 より前に取り込まれた可能性）")
+        return {}
+
+    # シートごとの取得元と、行を並べる基準
+    queries = {
+        "references": ("""SELECT * FROM bradb_literature
+                          WHERE source_row_no IS NOT NULL
+                          ORDER BY source_row_no""", ()),
+        "circuits":   ("""SELECT * FROM bradb_local_circuits
+                          WHERE origin_project_key = %s
+                          ORDER BY source_row_no NULLS LAST, circuit_id""", (project_key,)),
+        "connections":("""SELECT * FROM bradb_connections
+                          WHERE project_key = %s
+                          ORDER BY source_row_no NULLS LAST, connection_key""", (project_key,)),
+        "frg":        ("""SELECT * FROM bradb_bra_nodes
+                          WHERE project_key = %s
+                          ORDER BY source_row_no NULLS LAST, node_id""", (project_key,)),
+    }
+
+    out = {}
+    for sheet, spec in headers.items():
+        if sheet not in queries:
+            continue
+        columns = spec.get("columns") or []
+        mapped = {int(k): v for k, v in (spec.get("mapped") or {}).items()}
+        sql, params = queries[sheet]
+        cur.execute(sql, params)
+        rows = []
+        for rec in cur.fetchall():
+            extra = rec.get("extra") or {}
+            if isinstance(extra, str):
+                extra = json.loads(extra)
+            line = []
+            for i, cname in enumerate(columns):
+                db_col = mapped.get(i)
+                if db_col and not db_col.startswith("__") and db_col in rec:
+                    line.append(_sheet_value(rec[db_col]))
+                else:
+                    # 解釈しない列は extra から。列名が空の場合は位置で識別する。
+                    key = (cname or "").strip() or f"__col{i + 1}"
+                    line.append(_sheet_value(extra.get(key, "")))
+            rows.append(line)
+        out[sheet] = {"columns": columns, "rows": rows}
+
+    meta = prow["sheet_meta"]
+    if meta:
+        if isinstance(meta, str):
+            meta = json.loads(meta)
+        # Projectシートは縦持ちのため、1行目をヘッダーとみなさずそのまま出す
+        out["project"] = {"columns": None, "rows": meta}
+    if out:
+        logger.info("BRAシート再構成: %s",
+                    ", ".join(f"{k}={len(v['rows'])}行" for k, v in sorted(out.items())))
+    return out
+
+
+def _sheet_value(v):
+    """DB値をシートのセル文字列に戻す。"""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, (list, dict)):
+        return json.dumps(v, ensure_ascii=False)
+    return str(v)
 
 
 def export_source_rows(cur, project_id: str) -> dict:
@@ -713,7 +823,7 @@ def export_one(cur, project_id, outdir, fmt, verify_only, subtree_root=None) -> 
     else:
         circuits = bif + local
 
-    source_sheets = export_source_rows(cur, project_id)
+    source_sheets = export_bra_sheets_data(cur, project_id)
 
     report = build_completeness_report(cur, project_id, nodes, edges, bif, local,
                                        scope=scope, subtree_root=subtree_root,
