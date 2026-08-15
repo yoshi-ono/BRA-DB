@@ -4,3 +4,4 @@ WholeBIF-Exporter/all_csv
 WholeBIF-Exporter/xlsx
 log
 export
+*dump.sql
