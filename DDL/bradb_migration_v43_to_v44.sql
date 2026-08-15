@@ -37,7 +37,7 @@
 -- 冪等。再実行しても同じ結果になる。
 -- =============================================================================
 
-BEGIN;
+--BEGIN;
 
 -- -----------------------------------------------------------------------------
 -- 1. bradb_bra_nodes（BRANodeの現在状態）
@@ -172,7 +172,7 @@ DROP TABLE IF EXISTS bradb_source_rows;
 --   SELECT COUNT(*) FROM bradb_bra_nodes n JOIN bradb_projects p USING (project_key)
 --   WHERE p.project_id = 'YT25ITcAssociativeMemory';
 
-COMMIT;
+--COMMIT;
 
 -- =============================================================================
 -- AGEグラフ層の変更（DDLでは表現されないため、仕様として記載）

@@ -1,13 +1,16 @@
-pg_dump -C -d bra_db_v4_1 -U bra -f bra_db_v4_1_Create_20260812dump.sql
+pg_dump -C -d bra_db_v4_1 -U bra -f bra_db_v4_1_Create_20260816dump.sql
 
-vi bra_db_v4_1_Create_20260812dump.sql
-    bra_db_v4_1 -> bra_db_v4_2
+vi bra_db_v4_1_Create_20260816dump.sql
+    bra_db_v4_1 -> bra_db_v4_5
 
-sudo -u postgres psql -f bra_db_v4_1_Create_20260812dump.sql
+sudo -u postgres psql -f bra_db_v4_1_Create_20260816dump.sql
 
 
-psql -d bra_db_v4_2 -U bra -v ON_ERROR_STOP=1 <<'EOF'
+psql -d bra_db_v4_5 -U bra -v ON_ERROR_STOP=1 <<'EOF'
 BEGIN;
 \i bradb_migration_v41_to_v42.sql
+\i bradb_migration_v42_to_v43.sql
+\i bradb_migration_v43_to_v44.sql
+\i bradb_migration_v44_to_v45.sql
 ROLLBACK;   -- ← まず通るか確認。通ったら COMMIT に変えて本適用
 EOF

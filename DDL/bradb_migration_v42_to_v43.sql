@@ -26,7 +26,7 @@
 -- 冪等。再実行しても同じ結果になる。
 -- =============================================================================
 
-BEGIN;
+--BEGIN;
 
 -- -----------------------------------------------------------------------------
 -- 1. bradb_local_circuits.origin_project_key（定義元プロジェクト）
@@ -66,7 +66,6 @@ SELECT
     local_circuit_key AS circuit_key,
     circuit_id,
     circuit_kind,
-    origin_project_key,
     region,
     layer,
     is_uniform,
@@ -81,7 +80,8 @@ SELECT
     verified_at,
     contributor,
     created_at,
-    updated_at
+    updated_at,
+    origin_project_key
 FROM bradb_local_circuits;
 
 COMMENT ON VIEW bradb_circuits IS
@@ -99,7 +99,7 @@ COMMENT ON VIEW bradb_circuits IS
 --   LEFT JOIN bradb_projects p ON p.project_key = c.origin_project_key
 --   GROUP BY 1, 2 ORDER BY 1, 2;
 
-COMMIT;
+--COMMIT;
 
 -- =============================================================================
 -- AGEグラフ層の変更（DDLでは表現されないため、仕様として記載）

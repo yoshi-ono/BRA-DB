@@ -22,7 +22,7 @@
 -- 冪等。再実行しても同じ結果になる。
 -- =============================================================================
 
-BEGIN;
+--BEGIN;
 
 ALTER TABLE bradb_projects
     ADD COLUMN IF NOT EXISTS public_comment TEXT,
@@ -51,7 +51,7 @@ COMMENT ON COLUMN bradb_projects.description IS
 --   WHERE contributors IS NULL AND description IS NULL;
 --   → --replace での再取り込みで解消する。
 
-COMMIT;
+--COMMIT;
 
 -- =============================================================================
 -- ロールバック（必要な場合）
