@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.2
+BRA-DB インポートスクリプト v3.4
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,28 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.4 (2026-08-15): BRAシート全列を本体テーブルに保持（設計変更）
+        - bradb_source_rows（原本行アーカイブ）を廃止。復元の供給源として使うと
+          生データと競合する第二の表現になり、編集が反映されない問題があった。
+        - 各本体テーブルの extra JSONB に、取り込みが解釈しない列を保持。
+          データ領域を本体テーブルに一本化する。
+        - bradb_bra_nodes を新設し、BRANodeの属性の正をSQL層へ移す。
+          v3.0 決定③（bradb_frg_node_current の廃止）を意図的に取り消す。
+          FRGシートは76列あり、AGEのスキーマレスなプロパティでは扱いにくいため。
+          Circuit と同じく「構造はAGE、属性はSQL」に揃える。
+        - bradb_projects.sheet_headers に列順とDB列対応を、sheet_meta に
+          Projectシート（縦持ち）を保持し、シート復元を可能にする。
+    v3.3 (2026-08-15): 小野寺さん報告の2件を修正（不具合修正）
+        - 原本行の保持範囲を Review End Line までに限定。
+          従来は全行を読んでいたため、レビュー範囲外の空行やWholeBIF由来行まで
+          取り込んでいた（実測: circuits 3549行/実データ4件、frg 197行/実データ4件）。
+        - LocalCircuit に origin_project_key（定義元プロジェクト）を導入。
+          従来 --replace の削除条件が approval_source のみで、approval_source が
+          NULL となる通常BRAプロジェクトのLocalCircuitが削除されず、
+          再取り込み時に「既存のためスキップ」となって更新が反映されなかった。
+          あわせて ON CONFLICT DO UPDATE とし、自プロジェクト定義（および
+          定義元不明）のCircuitは更新できるようにした。他プロジェクトが
+          定義済みのCircuitは従来どおり書き換えず、警告を出す。
     v3.2 (2026-08-05): WholeBIF-RDB廃止に伴うデータ保持の見直し（機能追加）
         - 取り込み元シートの原本行を bradb_source_rows に保存。
           解釈しなかった列（Connections 42列中31列、FRG 65列中57列）も失わない。
@@ -246,6 +268,43 @@ CON_FALLBACK = {
 # 正規化時に先頭のアポストロフィを除去する。
 VALID_RELATION_SYMBOLS = {"=", "<", ">"}
 
+# 各シートで取り込みが解釈する列（列index → DB列名）。
+# ここに無い列は extra JSONB に保持され、シート復元時に元の位置へ戻される。
+CIRCUITS_MAPPED_COLS = {
+    0: "circuit_id", 1: "source_of_id", 2: "names", 3: "graph_order",
+    18: "sub_circuit_ids", 19: "transmitter", 20: "is_uniform",
+    21: "modulation_type", 27: "contributor", 28: "__project_id__",
+}
+FRG_MAPPED_COLS = {
+    28: "node_id", 29: "__subnodes__", 30: "circuit_id", 31: "__projected__",
+    52: "capability", 60: "requirements", 62: "output_semantics", 64: "comments",
+}
+REFERENCES_MAPPED_COLS = {
+    0: "literature_id", 1: "doi", 2: "url", 3: "literature_type", 4: "bibtex",
+}
+
+
+def _extra_from_row(row: list, header: list, mapped: dict) -> Optional[dict]:
+    """解釈しない列を {列名: 値} として抜き出す。
+
+    値が空の列は保持しない（復元時は空欄として補われるため、情報を失わない）。
+    列名が空の列は位置で識別する（復元時に列順から復元できる）。
+    """
+    out = {}
+    for i, v in enumerate(row):
+        if i in mapped or not (v or "").strip():
+            continue
+        name = (header[i] if i < len(header) else "") or f"__col{i + 1}"
+        out[name.strip() or f"__col{i + 1}"] = v
+    return out or None
+
+
+def _read_header(filepath: str) -> list:
+    """シートのヘッダー行（1行目）を返す。"""
+    with open(filepath, encoding="utf-8") as f:
+        return next(csv.reader(f), []) or []
+
+
 CAPABILITY_MECHANISM_DELIMITER = "<<mechanism to realize the capability>>"
 
 # Node IDプレフィックスからnode_roleへのマッピング（オントロジー文書 5.1節）
@@ -298,6 +357,9 @@ class BRANode:
     implementation: Optional[str] = None    # BA列のMechanism部分
     region_category: Optional[str] = None   # inROI / outROI / input / output / input/output
     comments: Optional[str] = None          # BM(65)列
+    circuit_id: Optional[str] = None        # AE(31) U.ノードが参照するCircuit
+    extra: Optional[dict] = None            # 解釈しない列（列名→値）
+    source_row_no: Optional[int] = None
 
 
 @dataclass
@@ -324,6 +386,8 @@ class LocalCircuitData:
     contributor: Optional[str] = None
     # v3.1 追加
     circuit_kind: str = "local"                  # local / bif
+    extra: Optional[dict] = None                 # 解釈しない列（列名→値）
+    source_row_no: Optional[int] = None
     region: Optional[str] = None                 # 所属領野（例: A8m_L）
     layer: Optional[str] = None                  # 層プレフィックス（例: L3, L5IT）
     approval_status: str = "unverified"          # approved / provisional / unverified
@@ -348,8 +412,9 @@ class ConnectionData:
     receiver_notation: Optional[str] = None
     size: Optional[str] = None
     in_depth_literature: Optional[str] = None
-    source_row_no: Optional[int] = None        # bradb_source_rows へのひも付け
+    source_row_no: Optional[int] = None        # Connectionsシート上の行番号
     connection_key: Optional[int] = None       # SQL INSERT 後に設定。AGEエッジの結合キー
+    extra: Optional[dict] = None               # 解釈しない列（スコア・レビュー列等）
     taxon: Optional[str] = None
     measurement_method: Optional[str] = None
     pointers_on_literature: Optional[str] = None
@@ -371,6 +436,8 @@ class LiteratureData:
     alt_url: Optional[str] = None
     literature_type: Optional[str] = None
     bibtex: Optional[str] = None
+    extra: Optional[dict] = None             # 解釈しない列（列名→値）
+    source_row_no: Optional[int] = None
 
 
 @dataclass
@@ -382,7 +449,8 @@ class ProjectBundle:
     bif_circuit_ids: list = field(default_factory=list)  # MAPS_TO_BIF先のCircuitID群
     local_circuits: list = field(default_factory=list)   # LocalCircuitData[]（local/bif両方）
     connections: list = field(default_factory=list)      # ConnectionData[]
-    source_rows: list = field(default_factory=list)      # {sheet, row_no, data}[]
+    sheet_headers: dict = field(default_factory=dict)    # {sheet: {"columns":[...], "mapped":{...}}}
+    sheet_meta_rows: list = field(default_factory=list)  # Projectシートの原本（縦持ち）
     literatures: list = field(default_factory=list)      # LiteratureData[]
 
 
@@ -474,13 +542,30 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     nodes, edges, bif_circuit_ids = _load_frg_csv(frg_path, project_id,
                                                   meta.frg_review_endline)
 
-    # v3.2: 全シートの原本行を保持する（解釈しなかった列も失わない）
-    source_rows = []
-    for sheet, path in (("project", meta_path), ("references", ref_path),
-                        ("circuits", cir_path), ("connections", con_path),
-                        ("frg", frg_path)):
+    # v3.4: シート復元のため、列順とDB列対応を保持する。
+    # 各行の値そのものは本体テーブル（明示列 + extra JSONB）に入る。
+    sheet_headers = {}
+    for sheet, path, mapped in (
+        ("references",  ref_path, REFERENCES_MAPPED_COLS),
+        ("circuits",    cir_path, CIRCUITS_MAPPED_COLS),
+        ("frg",         frg_path, FRG_MAPPED_COLS),
+    ):
         if os.path.exists(path):
-            source_rows.extend(_read_source_rows(path, sheet))
+            sheet_headers[sheet] = {"columns": _read_header(path),
+                                    "mapped": {str(k): v for k, v in mapped.items()}}
+    if os.path.exists(con_path):
+        con_header = _read_header(con_path)
+        con_map = _resolve_connection_columns(con_header)
+        sheet_headers["connections"] = {
+            "columns": con_header,
+            "mapped": {str(i): k for k, i in con_map.items()},
+        }
+    # Projectシートは縦持ちで複数の表が積まれた構造のため、行＝エンティティに写せない。
+    # 生の行列としてそのまま保持する。
+    sheet_meta_rows = []
+    if os.path.exists(meta_path):
+        with open(meta_path, encoding="utf-8") as f:
+            sheet_meta_rows = [r for r in csv.reader(f)]
 
     if nodes:
         project.root_node_id = nodes[0].node_id
@@ -495,7 +580,8 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
         project=project, nodes=nodes, edges=edges,
         bif_circuit_ids=bif_circuit_ids,
         local_circuits=local_circuits, connections=connections,
-        literatures=literatures, source_rows=source_rows,
+        literatures=literatures,
+        sheet_headers=sheet_headers, sheet_meta_rows=sheet_meta_rows,
     )
 
 
@@ -656,7 +742,7 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
     literatures = []
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
-        next(reader, None)  # ヘッダー行をスキップ
+        header = next(reader, None) or []
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
@@ -670,6 +756,8 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
                 literature_type=_safe_get(row, COL_REF_LIT_TYPE) or None,
                 bibtex=_safe_get(row, COL_REF_BIBTEX) or None,
                 contributor=contributor,
+                extra=_extra_from_row(row, header, REFERENCES_MAPPED_COLS),
+                source_row_no=i + 1,
             ))
     if review_endline:
         logger.info(f"Referencesシート: {len(literatures)}件 (Review End Line={review_endline})")
@@ -710,7 +798,7 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
     local_circuits = []
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
-        next(reader, None)
+        header = next(reader, None) or []
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
@@ -741,6 +829,8 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
                 source_of_id=source_of_id,
                 region=region,
                 layer=layer,
+                extra=_extra_from_row(row, header, CIRCUITS_MAPPED_COLS),
+                source_row_no=i + 1,
                 names=_safe_get(row, COL_CIR_NAMES) or None,
                 graph_order=graph_order,
                 is_uniform=is_uniform,
@@ -754,44 +844,6 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
     else:
         logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件")
     return local_circuits
-
-
-def _read_source_rows(filepath: str, sheet: str) -> list:
-    """シートの全内容を原本として読み取る。取り込みが解釈しない列も保持する。
-
-    格納形式:
-      row_no = 0 : {"__columns__": [データキー...], "__header__": [元のヘッダー文字列...]}
-                   jsonbオブジェクトはキー順序を保存しないため、列順は配列で持つ。
-                   空欄や同名のヘッダーはデータキーとして使えないため補正するが、
-                   復元時に元の見出しへ戻せるよう原文も併せて保持する。
-      row_no >= 1: {"データキー": "値", ...}
-                   同名列は "列名__2"、空欄列は "__colN" のように補正する。
-    末尾の完全な空行は復元時のノイズになるため落とす。
-    """
-    rows = []
-    with open(filepath, encoding="utf-8") as f:
-        raw_rows = list(csv.reader(f))
-    if not raw_rows:
-        return rows
-    while raw_rows and not any((c or "").strip() for c in raw_rows[-1]):
-        raw_rows.pop()
-    if not raw_rows:
-        return rows
-
-    header, seen, cols = raw_rows[0], {}, []
-    for i, name in enumerate(header):
-        key = (name or "").strip() or f"__col{i+1}"
-        seen[key] = seen.get(key, 0) + 1
-        cols.append(key if seen[key] == 1 else f"{key}__{seen[key]}")
-    rows.append({"sheet": sheet, "row_no": 0,
-                 "data": {"__columns__": cols,
-                          "__header__": [(c or "") for c in header]}})
-
-    for n, row in enumerate(raw_rows[1:], start=1):
-        rows.append({"sheet": sheet, "row_no": n,
-                     "data": {c: (row[i] if i < len(row) else "") for i, c in enumerate(cols)}})
-    logger.info(f"原本行を保持: {sheet} {len(rows) - 1}行 x {len(cols)}列")
-    return rows
 
 
 def _normalize_relation(raw: str) -> Optional[str]:
@@ -908,6 +960,7 @@ def _load_connections_csv(filepath: str, contributor: str,
                 size=_blank_if_placeholder(_safe_get(row, col["size"])),
                 in_depth_literature=_blank_if_placeholder(_safe_get(row, col["in_depth"])),
                 taxon=_blank_if_placeholder(_safe_get(row, col["taxon"])),
+                extra=_extra_from_row(row, header, set(col.values())),
                 measurement_method=_safe_get(row, col["measurement"]) or None,
                 pointers_on_literature=_safe_get(row, col["pointers_lit"]) or None,
                 pointers_on_figure=_safe_get(row, col["pointers_fig"]) or None,
@@ -945,7 +998,7 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
 
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
-        next(reader, None)
+        header = next(reader, None) or []
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
@@ -968,6 +1021,9 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
                 interface=_safe_get(row, COL_FRG_PROJECTED) or None,
                 implementation=implementation or None,
                 comments=_safe_get(row, COL_FRG_COMMENTS) or None,
+                circuit_id=_safe_get(row, COL_FRG_CIRCUIT_ID) or None,
+                extra=_extra_from_row(row, header, FRG_MAPPED_COLS),
+                source_row_no=i + 1,
             ))
 
             # SUBNODEエッジ（AD列: Subnodes）
@@ -1332,8 +1388,9 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             contributor, contributors, description,
             root_node_id, source_file,
             cobrac_generated, cultivate_source,
+            sheet_headers, sheet_meta,
             import_status, version
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'imported', 1)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'imported', 1)
         RETURNING project_key
     """, (
         p.project_id, p.project_kind, p.roi_circuit_id, p.roi_label,
@@ -1341,47 +1398,86 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
         p.contributor, p.contributors, p.description,
         p.root_node_id, p.source_file,
         p.cobrac_generated, p.cultivate_source,
+        json.dumps(bundle.sheet_headers, ensure_ascii=False) if bundle.sheet_headers else None,
+        json.dumps(bundle.sheet_meta_rows, ensure_ascii=False) if bundle.sheet_meta_rows else None,
     ))
     project_key = cur.fetchone()["project_key"]
     logger.info(f"bradb_projects INSERT完了: project_key={project_key}")
 
-    inserted_circuits = 0
+    # v3.3: 自プロジェクトが定義したCircuit（および定義元不明のもの）は更新する。
+    # circuit_id はDB全体でUNIQUEな共有語彙のため、他プロジェクトが定義済みの
+    # Circuitは書き換えず、警告のうえスキップする。
+    n_inserted = n_updated = 0
+    foreign_ids = []
     for lc in bundle.local_circuits:
         sub_json = json.dumps(lc.sub_circuit_ids, ensure_ascii=False) if lc.sub_circuit_ids else None
         cur.execute("""
             INSERT INTO bradb_local_circuits (
                 circuit_id, circuit_kind, source_of_id, names, graph_order,
                 is_uniform, transmitter, modulation_type, sub_circuit_ids, contributor,
-                region, layer, approval_status, approval_source, verified_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (circuit_id) DO NOTHING
-            RETURNING local_circuit_key
+                region, layer, approval_status, approval_source, verified_at,
+                origin_project_key, extra, source_row_no
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (circuit_id) DO UPDATE SET
+                circuit_kind       = EXCLUDED.circuit_kind,
+                source_of_id       = EXCLUDED.source_of_id,
+                names              = EXCLUDED.names,
+                graph_order        = EXCLUDED.graph_order,
+                is_uniform         = EXCLUDED.is_uniform,
+                transmitter        = EXCLUDED.transmitter,
+                modulation_type    = EXCLUDED.modulation_type,
+                sub_circuit_ids    = EXCLUDED.sub_circuit_ids,
+                contributor        = EXCLUDED.contributor,
+                region             = EXCLUDED.region,
+                layer              = EXCLUDED.layer,
+                approval_status    = EXCLUDED.approval_status,
+                approval_source    = EXCLUDED.approval_source,
+                verified_at        = EXCLUDED.verified_at,
+                origin_project_key = EXCLUDED.origin_project_key,
+                extra              = EXCLUDED.extra,
+                source_row_no      = EXCLUDED.source_row_no,
+                updated_at         = NOW()
+            WHERE bradb_local_circuits.origin_project_key IS NULL
+               OR bradb_local_circuits.origin_project_key = EXCLUDED.origin_project_key
+            RETURNING local_circuit_key, (xmax = 0) AS was_inserted
         """, (
             lc.circuit_id, lc.circuit_kind, lc.source_of_id, lc.names, lc.graph_order,
             lc.is_uniform, lc.transmitter, lc.modulation_type,
             sub_json, lc.contributor or p.contributor,
             lc.region, lc.layer, lc.approval_status, lc.approval_source, lc.verified_at,
+            project_key,
+            json.dumps(lc.extra, ensure_ascii=False) if lc.extra else None,
+            lc.source_row_no,
         ))
-        if cur.fetchone() is not None:
-            inserted_circuits += 1
-    skipped = len(bundle.local_circuits) - inserted_circuits
-    logger.info(f"bradb_local_circuits INSERT完了: {inserted_circuits}件"
-                + (f"（既存のためスキップ {skipped}件）" if skipped else ""))
-    if skipped:
+        row = cur.fetchone()
+        if row is None:
+            foreign_ids.append(lc.circuit_id)
+        elif row["was_inserted"]:
+            n_inserted += 1
+        else:
+            n_updated += 1
+    logger.info(f"bradb_local_circuits 書き込み完了: 新規{n_inserted}件 / 更新{n_updated}件"
+                + (f" / 他プロジェクト定義のためスキップ{len(foreign_ids)}件" if foreign_ids else ""))
+    if foreign_ids:
         logger.warning(
-            f"既存のcircuit_idが{skipped}件ありINSERTをスキップしました。"
-            "BIF正本の差し替えには別途UPDATE経路が必要です（v3.1では未対応）"
+            f"他プロジェクトが定義済みのcircuit_idを{len(foreign_ids)}件スキップしました: "
+            f"{', '.join(foreign_ids[:5])}"
+            + (" ..." if len(foreign_ids) > 5 else "")
+            + "。共有語彙のため定義元以外からは書き換えません"
         )
 
     for lit in bundle.literatures:
         cur.execute("""
             INSERT INTO bradb_literature (
-                literature_id, doi, url, literature_type, bibtex, contributor
-            ) VALUES (%s, %s, %s, %s, %s, %s)
+                literature_id, doi, url, literature_type, bibtex, contributor,
+                extra, source_row_no
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (literature_id) DO NOTHING
         """, (
             lit.literature_id, lit.doi, lit.alt_url,
             lit.literature_type, lit.bibtex, lit.contributor,
+            json.dumps(lit.extra, ensure_ascii=False) if lit.extra else None,
+            lit.source_row_no,
         ))
         cur.execute("""
             INSERT INTO bradb_project_literature (project_key, literature_key, contributor)
@@ -1391,18 +1487,40 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
         """, (project_key, p.contributor, lit.literature_id))
     logger.info(f"bradb_literature INSERT完了: {len(bundle.literatures)}件")
 
-    # --- v3.2: 取り込み元シートの原本行 ---
-    for sr in bundle.source_rows:
+    # --- v3.4: BRANodeの現在状態（SQL層が属性の正） ---
+    for nd in bundle.nodes:
         cur.execute("""
-            INSERT INTO bradb_source_rows (project_key, sheet, row_no, data)
-            VALUES (%s, %s, %s, %s)
-            ON CONFLICT (project_key, sheet, row_no) DO NOTHING
-        """, (project_key, sr["sheet"], sr["row_no"],
-              json.dumps(sr["data"], ensure_ascii=False)))
-    if bundle.source_rows:
-        sheets = sorted({sr["sheet"] for sr in bundle.source_rows})
-        logger.info(f"bradb_source_rows INSERT完了: {len(bundle.source_rows)}行 "
-                    f"({', '.join(sheets)})")
+            INSERT INTO bradb_bra_nodes (
+                project_key, node_id, source_row_no, node_role,
+                capability, requirements, output_semantics, interface,
+                implementation, region_category, circuit_id, comments,
+                extra, contributor
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (project_key, node_id) DO UPDATE SET
+                source_row_no    = EXCLUDED.source_row_no,
+                node_role        = EXCLUDED.node_role,
+                capability       = EXCLUDED.capability,
+                requirements     = EXCLUDED.requirements,
+                output_semantics = EXCLUDED.output_semantics,
+                interface        = EXCLUDED.interface,
+                implementation   = EXCLUDED.implementation,
+                region_category  = EXCLUDED.region_category,
+                circuit_id       = EXCLUDED.circuit_id,
+                comments         = EXCLUDED.comments,
+                extra            = EXCLUDED.extra,
+                current_version  = bradb_bra_nodes.current_version + 1,
+                updated_at       = NOW()
+        """, (
+            project_key, nd.node_id, nd.source_row_no, nd.node_role,
+            nd.capability, nd.requirements, nd.output_semantics, nd.interface,
+            nd.implementation, nd.region_category, nd.circuit_id, nd.comments,
+            json.dumps(nd.extra, ensure_ascii=False) if nd.extra else None,
+            p.contributor,
+        ))
+    if bundle.nodes:
+        n_extra = sum(1 for n in bundle.nodes if n.extra)
+        logger.info(f"bradb_bra_nodes 書き込み完了: {len(bundle.nodes)}件"
+                    f"（解釈外の列を保持 {n_extra}件）")
 
     # --- v3.2: Connection の属性（SQL層が属性の正） ---
     for cn in bundle.connections:
@@ -1415,9 +1533,9 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 reference_id, taxon, measurement_method,
                 pointers_on_literature, pointers_on_figure, in_depth_literature,
                 size, comments, derived_flow,
-                approval_status, approval_source, verified_at, contributor
+                approval_status, approval_source, verified_at, contributor, extra
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      %s, %s, %s, %s, %s, %s, %s)
+                      %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING connection_key
         """, (
             project_key, cn.source_row_no,
@@ -1429,6 +1547,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             cn.size, cn.comments, cn.derived_flow,
             cn.approval_status, cn.approval_source, cn.verified_at,
             cn.contributor or p.contributor,
+            json.dumps(cn.extra, ensure_ascii=False) if cn.extra else None,
         ))
         cn.connection_key = cur.fetchone()["connection_key"]
     if bundle.connections:
@@ -1509,20 +1628,13 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
     now = datetime.now().isoformat()
 
     for node in bundle.nodes:
+        # v3.4: 属性は bradb_bra_nodes（SQL層）が正。
+        # AGE層は構造探索の起点として、node_id / project_id / node_role のみを持つ。
+        # Circuit と同じ「構造はAGE、属性はSQL」の分担に揃える。
         props = _cypher_props({
-            "node_id":          node.node_id,
-            "project_id":       node.project_id,
-            "node_role":        node.node_role,
-            "capability":       node.capability,
-            "requirements":     node.requirements,
-            "output_semantics": node.output_semantics,
-            "interface":        node.interface,
-            "implementation":   node.implementation,
-            "region_category":  node.region_category,
-            "current_version":  1,
-            "contributor":      bundle.project.contributor,
-            "created_at":       now,
-            "updated_at":       now,
+            "node_id":    node.node_id,
+            "project_id": node.project_id,
+            "node_role":  node.node_role,
         })
         cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
@@ -1545,6 +1657,7 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
         label = "BIFCircuit" if lc.circuit_kind == "bif" else "LocalCircuit"
         # v3.1: names / region / layer を追加。可視化がグラフ層だけで完結するようにする。
         sets  = ", ".join([
+            f"lc.origin_project_id = {_cypher_value(bundle.project.project_id)}",
             f"lc.names = {_cypher_value(lc.names)}",
             f"lc.region = {_cypher_value(lc.region)}",
             f"lc.layer = {_cypher_value(lc.layer)}",
@@ -1692,7 +1805,7 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
         ) VALUES (%s, 'manual', %s, %s, %s, 0, %s)
     """, (
         project_key, bundle.project.contributor, source_path, records_inserted,
-        f"Imported via import_bra_project.py v3.2 "
+        f"Imported via import_bra_project.py v3.3 "
         f"(project_kind={bundle.project.project_kind}) at {datetime.now().isoformat()}"
     ))
     logger.info("import_log記録完了")
@@ -1711,10 +1824,12 @@ def _existing_project_key(cur, project_id: str):
 
 def _count_existing(cur, project_id: str) -> tuple:
     """このプロジェクト由来として既に格納されているCircuit数・Connection数を返す。"""
-    cur.execute(
-        "SELECT COUNT(*) AS cnt FROM bradb_local_circuits WHERE approval_source = %s",
-        (project_id,)
-    )
+    cur.execute("""
+        SELECT COUNT(*) AS cnt FROM bradb_local_circuits c
+        WHERE c.approval_source = %s
+           OR c.origin_project_key = (SELECT project_key FROM bradb_projects
+                                      WHERE project_id = %s)
+    """, (project_id, project_id))
     n_circuits = cur.fetchone()["cnt"]
     # v3.2: Connectionの正はSQL層（bradb_connections）
     cur.execute("""
@@ -1789,7 +1904,7 @@ def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = Fals
         cur.execute(f"""
             SELECT * FROM cypher('bradb_graph', $$
                 MATCH (c:{label})
-                WHERE c.approval_source = {src}
+                WHERE c.origin_project_id = {pid_lit} OR c.approval_source = {src}
                 DETACH DELETE c
             $$) AS (result agtype)
         """)
@@ -1802,9 +1917,15 @@ def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = Fals
 
     # --- SQL層（子テーブルから順に）---
     for table in ("bradb_import_log", "bradb_bra_node_history", "bradb_project_literature",
-                  "bradb_connections", "bradb_source_rows"):
+                  "bradb_connections", "bradb_bra_nodes"):
         cur.execute(f"DELETE FROM {table} WHERE project_key = %s", (project_key,))
-    cur.execute("DELETE FROM bradb_local_circuits WHERE approval_source = %s", (pid,))
+    # v3.3: 定義元プロジェクトで削除する。approval_source は BIF正本にしか入らず、
+    # 通常BRAプロジェクトのLocalCircuitが削除対象から漏れていた（小野寺さん報告）。
+    cur.execute("""
+        DELETE FROM bradb_local_circuits
+        WHERE origin_project_key = %s OR approval_source = %s
+    """, (project_key, pid))
+    logger.info(f"Circuit削除: {cur.rowcount}件")
     cur.execute("DELETE FROM bradb_projects WHERE project_key = %s", (project_key,))
     logger.info(f"既存データの削除完了: project_id={pid}")
 
@@ -1915,18 +2036,18 @@ def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> boo
             )
             ok = False
 
-    # --- 原本行: シートごとの保持件数を記録する ---
-    if bundle.source_rows:
+    # --- BRANode: SQL層（属性の正）との照合 ---
+    if bundle.nodes:
         cur.execute("""
-            SELECT COUNT(*) AS cnt FROM bradb_source_rows s
+            SELECT COUNT(*) AS cnt FROM bradb_bra_nodes n
             JOIN bradb_projects p USING (project_key)
             WHERE p.project_id = %s
         """, (bundle.project.project_id,))
-        sql_rows = cur.fetchone()["cnt"]
-        logger.info(f"原本行照合: 期待={len(bundle.source_rows)}, SQL={sql_rows}")
-        if sql_rows != len(bundle.source_rows):
+        sql_nodes = cur.fetchone()["cnt"]
+        logger.info(f"BRANode(SQL)照合: 期待={len(bundle.nodes)}, SQL={sql_nodes}")
+        if sql_nodes != len(bundle.nodes):
             logger.error(
-                f"整合性チェック失敗（原本行）: 期待={len(bundle.source_rows)}, SQL={sql_rows}"
+                f"整合性チェック失敗（BRANode/SQL）: 期待={len(bundle.nodes)}, SQL={sql_nodes}"
             )
             ok = False
 
