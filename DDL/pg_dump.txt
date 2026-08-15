@@ -1,9 +1,9 @@
-pg_dump -C -d bra_db_v4_1 -U bra -f bra_db_v4_1_Create_20260811.sql
+pg_dump -C -d bra_db_v4_1 -U bra -f bra_db_v4_1_Create_20260812dump.sql
 
-vi bra_db_v4_1_Create_20260811.sql
+vi bra_db_v4_1_Create_20260812dump.sql
     bra_db_v4_1 -> bra_db_v4_2
 
-sudo -u postgres psql -f bra_db_v4_1_Create_20260811.sql
+sudo -u postgres psql -f bra_db_v4_1_Create_20260812dump.sql
 
 
 psql -d bra_db_v4_2 -U bra -v ON_ERROR_STOP=1 <<'EOF'
