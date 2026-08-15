@@ -1,6 +1,6 @@
 """
 export_bra_nodes.py
-BRA-DB 全BRA Node 出力・完備性検証プログラム v0.6
+BRA-DB 全BRA Node 出力・完備性検証プログラム v0.7
 
 目的:
     import_bra_project.py の逆向き処理。BRA-DB（PostgreSQL + Apache AGE）から
@@ -21,7 +21,8 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.6
 リストモード（起点を選ぶためのカタログ出力）:
     - --format bra_sheets : 取り込み元と同じ5シート構成へ復元（原本行から）
     - --list projects : project_id + project_kind + roi_label + tlf + ノード件数
-    - --list nodes    : node_id + project_id + node_role + capability（既定=Requirementのみ / --all_roles で全種）
+    - --list nodes    : node_id + project_id + node_role + capability + requirements + circuit_id
+                        （既定=全ロール / --role で絞り込み）
 
 設計メモ（import_bra_project.py v2.6 / bradb_ddl_v4.sql に準拠）:
     - AGEグラフ層がBRANodeの現在状態のSSOT。属性はBRANode頂点から読む。
@@ -41,6 +42,13 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.6
     - import_bra_project.py v3.1 / bradb_ddl_v4.sql + bradb_migration_v4_to_v41.sql を前提とする。
 
 変更履歴:
+    v0.7 (2026-08-15): --list nodes の既定と取得元を修正（不具合修正）
+        - --list nodes が既定で node_role='Requirement' に絞っており、
+          出力が R.XXXX だけになっていた。既定を全ロールに変更し、
+          絞り込みは --role で明示指定する形にした（--all_roles は互換のため受理）。
+        - 取得元を AGE から SQL層（bradb_bra_nodes）へ変更。
+          import v3.4 で capability 等の属性がAGEから外れており、
+          このままでは capability が常に空になっていた。
     v0.6 (2026-08-15): データ領域の一本化に追随（設計変更）
         - BRANode を SQL層（bradb_bra_nodes）から読む。
           import v3.4 で属性の正がSQLへ移り、AGEは構造探索用の最小限になった。
@@ -90,7 +98,8 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.6
     # 選択元リスト（起点候補）
     python export_bra_nodes.py --list projects --out ./export --user onodera --password xxx
     python export_bra_nodes.py --list nodes --out ./export --user onodera --password xxx           # Requirementのみ
-    python export_bra_nodes.py --list nodes --project_id YT25ITcAssociativeMemory --all_roles ...  # 特定Pの全role
+    python export_bra_nodes.py --list nodes --project_id YT25ITcAssociativeMemory ...        # 特定Pの全ノード
+    python export_bra_nodes.py --list nodes --role Requirement ...                          # R.ノードのみ
 
     # 完備性レポートのみ（ファイル出力なし）
     python export_bra_nodes.py --project_id YT25ITcAssociativeMemory --verify_only --user onodera --password xxx
@@ -581,24 +590,36 @@ def list_projects(cur) -> list:
     return [dict(r) for r in cur.fetchall()]
 
 
-def list_nodes(cur, project_id=None, all_roles=False) -> list:
-    conds = []
+def list_nodes(cur, project_id=None, role=None) -> list:
+    """BRANodeの一覧を返す（ノードセレクタ）。
+
+    v0.7: 既定を全ロールに変更した。従来は Requirement のみを返しており、
+    出力が R.XXXX だけになっていた。絞り込みは role で明示指定する。
+    取得元も SQL層（bradb_bra_nodes）へ移した。import v3.4 で属性の正がSQLへ移り、
+    AGE の BRANode は node_id / project_id / node_role のみになったため。
+    """
+    conds, params = [], []
     if project_id:
-        conds.append(f"n.project_id = {_cypher_value(project_id)}")
-    if not all_roles:
-        conds.append("n.node_role = 'Requirement'")
+        conds.append("p.project_id = %s")
+        params.append(project_id)
+    if role:
+        conds.append("n.node_role = %s")
+        params.append(role)
     where = ("WHERE " + " AND ".join(conds)) if conds else ""
-    cols = ["node_id", "project_id", "node_role", "capability"]
-    ret = ", ".join(f"n.{c}" for c in cols)
-    as_cols = ", ".join(f"{c} agtype" for c in cols)
     cur.execute(f"""
-        SELECT * FROM cypher('{GRAPH_NAME}', $$
-            MATCH (n:BRANode)
-            {where}
-            RETURN {ret}
-        $$) AS ({as_cols})
-    """)
-    return [{c: agt(r[c]) for c in cols} for r in cur.fetchall()]
+        SELECT n.node_id, p.project_id, n.node_role, n.capability,
+               n.requirements, n.circuit_id
+        FROM bradb_bra_nodes n JOIN bradb_projects p USING (project_key)
+        {where}
+        ORDER BY p.project_id, n.source_row_no NULLS LAST, n.node_id
+    """, tuple(params))
+    rows = [dict(r) for r in cur.fetchall()]
+    if rows:
+        import collections as _c
+        dist = _c.Counter(r["node_role"] for r in rows)
+        logger.info("ノード一覧: %d件（%s）", len(rows),
+                    ", ".join(f"{k}={v}" for k, v in sorted(dist.items())))
+    return rows
 
 
 # =============================================================================
@@ -859,8 +880,10 @@ def main():
     parser.add_argument("--subtree_root",
                         help="FRG部分木セレクタの起点Node ID（--project_id と併用）")
 
+    parser.add_argument("--role", choices=["Requirement", "Capability", "Uniform", "Assembly"],
+                        help="[--list nodes] 指定したnode_roleのみ出力（既定は全ロール）")
     parser.add_argument("--all_roles", action="store_true",
-                        help="[--list nodes] 全node_roleを出力（既定はRequirementのみ）")
+                        help="[非推奨] 全ロール出力は既定になりました（互換のため受理）")
 
     parser.add_argument("--out", default="./export", help="出力ディレクトリ（デフォルト: ./export）")
     parser.add_argument("--format", choices=["csv", "json", "bra_sheets"], default="csv", help="出力形式")
@@ -902,12 +925,13 @@ def main():
                                    args.format)
                     return
                 if args.list == "nodes":
-                    rows = list_nodes(cur, project_id=args.project_id, all_roles=args.all_roles)
-                    logger.info("Node一覧: %d件 (%s)", len(rows),
-                                "全role" if args.all_roles else "Requirementのみ")
+                    if args.all_roles:
+                        logger.info("--all_roles は既定になったため指定は不要です")
+                    rows = list_nodes(cur, project_id=args.project_id, role=args.role)
                     if not args.verify_only:
                         write_list(args.out, "nodes", rows,
-                                   ["node_id", "project_id", "node_role", "capability"],
+                                   ["node_id", "project_id", "node_role", "capability",
+                                    "requirements", "circuit_id"],
                                    args.format)
                     return
 
