@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.4
+BRA-DB インポートスクリプト v3.5
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,13 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.5 (2026-08-15): Projectシート第1表の解析（機能追加）
+        - Projectシート第1表（Contributor / Project ID / List of contributors /
+          Description / BRA version / Public Comment）を解析するようにした。
+          従来この表は一度も読まれておらず、bradb_projects.contributors と
+          description は列があるにもかかわらず常にNULLだった。
+          テンプレートへの Public Comment 列追加にあわせて対応する。
+        - 解析しない列は sheet_meta に原本として残る。
     v3.4 (2026-08-15): BRAシート全列を本体テーブルに保持（設計変更）
         - bradb_source_rows（原本行アーカイブ）を廃止。復元の供給源として使うと
           生データと競合する第二の表現になり、編集が反映されない問題があった。
@@ -334,6 +341,8 @@ class ProjectData:
     tlf_description: Optional[str]      # project_kind='bif' では None を許容
     contributor: str
     project_kind: str = "bra"           # bra / bif
+    bra_version: Optional[str] = None
+    public_comment: Optional[str] = None
     roi_label: Optional[str] = None
     tlf_label: Optional[str] = None
     contributors: Optional[str] = None
@@ -464,6 +473,14 @@ class ProjectMeta:
     1行目はヘッダー、2〜50行目（49行）がデータ行であることを意味する。
     None の場合は「指定なし＝全行を読み込む」を表す。
     """
+    # 第1表（Contributor / Project ID / List of contributors / Description /
+    # BRA version / Public Comment）由来。v3.5で解析対象に加えた。
+    contributor: Optional[str] = None
+    contributors: Optional[str] = None
+    description: Optional[str] = None
+    bra_version: Optional[str] = None
+    public_comment: Optional[str] = None
+
     references_review_endline: Optional[int] = None
     circuits_review_endline: Optional[int] = None
     connections_review_endline: Optional[int] = None
@@ -507,19 +524,6 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     """
     logger.info(f"CSVディレクトリを読み込みます: {dirpath}/{project_id}_*.csv")
 
-    project = ProjectData(
-        project_id=project_id,
-        roi_circuit_id=roi_circuit_id,
-        tlf_description=tlf_description,
-        contributor=contributor,
-        project_kind=project_kind,
-        roi_label=roi_label,
-        tlf_label=tlf_label,
-        source_file=dirpath,
-        cobrac_generated=cobrac_generated,
-        cultivate_source=cultivate_source,
-    )
-
     meta_path = os.path.join(dirpath, f"{project_id}_project.csv")
     ref_path  = os.path.join(dirpath, f"{project_id}_references.csv")
     cir_path  = os.path.join(dirpath, f"{project_id}_circuits.csv")
@@ -529,6 +533,25 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     meta = _load_project_meta_csv(meta_path) if os.path.exists(meta_path) else ProjectMeta()
     if not os.path.exists(meta_path):
         logger.warning(f"Projectシートが見つかりません: {meta_path}。全行を読み込みます")
+
+    project = ProjectData(
+        project_id=project_id,
+        roi_circuit_id=roi_circuit_id,
+        tlf_description=tlf_description,
+        # 第1表に記載があればそれを優先する（シートが一次情報のため）。
+        # 無い場合はCLI引数にフォールバックする。
+        contributor=meta.contributor or contributor,
+        contributors=meta.contributors,
+        description=meta.description,
+        bra_version=meta.bra_version,
+        public_comment=meta.public_comment,
+        project_kind=project_kind,
+        roi_label=roi_label,
+        tlf_label=tlf_label,
+        source_file=dirpath,
+        cobrac_generated=cobrac_generated,
+        cultivate_source=cultivate_source,
+    )
 
     literatures    = _load_references_csv(ref_path, contributor,
                                           meta.references_review_endline) if os.path.exists(ref_path) else []
@@ -713,6 +736,40 @@ def _load_project_meta_csv(filepath: str) -> ProjectMeta:
             )
             return None
         return value
+
+    # --- 第1表（Contributor / Project ID / ... / Public Comment）---
+    # "Contributor" と "Project ID" を含むヘッダー行を探し、その次行を値とする。
+    # 列の追加（Public Comment 等）に耐えるよう、位置ではなく列名で対応づける。
+    _FIRST_TABLE_FIELDS = {
+        "contributor":         "contributor",
+        "list of contributors":"contributors",
+        "description":         "description",
+        "bra version":         "bra_version",
+        "public comment":      "public_comment",
+    }
+    for i, row in enumerate(rows):
+        low = [(c or "").strip().lower() for c in row]
+        if "contributor" in low and "project id" in low and i + 1 < len(rows):
+            values = rows[i + 1]
+            found = []
+            for j, name in enumerate(low):
+                field = _FIRST_TABLE_FIELDS.get(name)
+                if not field:
+                    continue
+                v = (values[j] if j < len(values) else "").strip()
+                if v:
+                    setattr(meta, field, v)
+                    found.append(name)
+            if found:
+                logger.info(f"Projectシート第1表: {', '.join(found)}")
+            unknown = [n for n in low
+                       if n and n not in _FIRST_TABLE_FIELDS and n != "project id"]
+            if unknown:
+                logger.info(f"Projectシート第1表の未対応列（sheet_metaに原本を保持）: "
+                            f"{', '.join(unknown)}")
+            break
+    else:
+        logger.warning("Projectシート第1表（Contributor / Project ID …）が見つかりません")
 
     meta.references_review_endline  = _parse_int("References")
     meta.circuits_review_endline    = _parse_int("Circuits")
@@ -1389,8 +1446,10 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             root_node_id, source_file,
             cobrac_generated, cultivate_source,
             sheet_headers, sheet_meta,
+            bra_version, public_comment,
             import_status, version
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'imported', 1)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                  'imported', 1)
         RETURNING project_key
     """, (
         p.project_id, p.project_kind, p.roi_circuit_id, p.roi_label,
@@ -1400,6 +1459,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
         p.cobrac_generated, p.cultivate_source,
         json.dumps(bundle.sheet_headers, ensure_ascii=False) if bundle.sheet_headers else None,
         json.dumps(bundle.sheet_meta_rows, ensure_ascii=False) if bundle.sheet_meta_rows else None,
+        p.bra_version, p.public_comment,
     ))
     project_key = cur.fetchone()["project_key"]
     logger.info(f"bradb_projects INSERT完了: project_key={project_key}")
