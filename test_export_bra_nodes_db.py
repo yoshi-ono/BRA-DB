@@ -78,6 +78,10 @@ def command_text(command):
     return " ".join(subprocess.list2cmdline([part]) for part in command)
 
 
+def format_result_text(result):
+    return json.dumps(result, ensure_ascii=False, indent=2, default=str) + "\n"
+
+
 def read_csv(path):
     with path.open(encoding="utf-8", newline="") as stream:
         return [
@@ -538,6 +542,94 @@ def run_case(args, run_dir, expected, number, name, command, expected_exit=0,
     }
 
 
+def run_csv_and_json_case(args, run_dir, expected, number, python_path):
+    name = "export_csv_and_json"
+    out_dir = run_dir / f"{number:02d}_{name}"
+    out_dir.mkdir(parents=True, exist_ok=False)
+    log_path = run_dir / f"{number:02d}_{name}.log"
+    started = datetime.now().astimezone()
+    start = time.monotonic()
+    format_results = {}
+
+    with log_path.open("w", encoding="utf-8") as log:
+        log.write(f"case: {name}\nstarted_at: {started.isoformat()}\n")
+        log.write(f"cwd: {ROOT}\nformats: csv, json\n")
+        for format_name, validator in (
+            ("csv", validate_csv_export),
+            ("json", validate_json_export),
+        ):
+            format_out = out_dir / format_name
+            command = [
+                *base_command(args, python_path, format_out),
+                "--project_id", PROJECT_ID,
+                "--format", format_name,
+            ]
+            log.write(f"\n===== {format_name} command =====\n")
+            log.write(f"command: {command_text(redact_command(command))}\n")
+            log.write(f"\n===== {format_name} process output =====\n")
+            log.flush()
+            timed_out = False
+            return_code = None
+            try:
+                completed = subprocess.run(
+                    command,
+                    cwd=ROOT,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=args.timeout,
+                    check=False,
+                )
+                return_code = completed.returncode
+                process_output = completed.stdout or ""
+                log.write(process_output)
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                process_output = exc.stdout or ""
+                if isinstance(process_output, bytes):
+                    process_output = process_output.decode(errors="replace")
+                log.write(process_output)
+                log.write(f"\nTIMEOUT: {args.timeout}秒を超えました\n")
+
+            exit_ok = not timed_out and return_code == 0
+            text_ok = "完備性レポート" in process_output
+            validation_ok = True
+            validation = None
+            if exit_ok and text_ok:
+                try:
+                    validation_ok, validation = validator(format_out, expected)
+                except Exception as exc:
+                    validation_ok = False
+                    validation = {"error": f"生成物検証失敗: {exc}"}
+            passed = exit_ok and text_ok and validation_ok
+            format_results[format_name] = {
+                "status": "PASS" if passed else "FAIL",
+                "actual_exit_code": return_code,
+                "exit_code_ok": exit_ok,
+                "expected_text_ok": text_ok,
+                "validation_ok": validation_ok,
+                "validation": validation,
+                "output_dir": str(format_out.relative_to(run_dir)),
+            }
+            log.write(f"\n===== {format_name} result =====\n")
+            log.write(format_result_text(format_results[format_name]))
+
+    passed = all(result["status"] == "PASS" for result in format_results.values())
+    duration = round(time.monotonic() - start, 3)
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write("\n===== combined test result =====\n")
+        log.write(f"duration_seconds: {duration}\n")
+        log.write(f"status: {'PASS' if passed else 'FAIL'}\n")
+    return {
+        "name": name,
+        "status": "PASS" if passed else "FAIL",
+        "formats": format_results,
+        "duration_seconds": duration,
+        "log": log_path.name,
+        "output_dir": out_dir.name,
+    }
+
+
 def main():
     args = parse_args()
     try:
@@ -573,25 +665,24 @@ def main():
             validator=lambda out, exp: validate_node_list(
                 out, exp["roles"]["Requirement"], exp
             ))
-    execute(5, "export_csv", ["--project_id", PROJECT_ID, "--format", "csv"],
-            expected_text="完備性レポート", validator=validate_csv_export)
-    execute(6, "export_json", ["--project_id", PROJECT_ID, "--format", "json"],
-            expected_text="完備性レポート", validator=validate_json_export)
-    execute(7, "export_subtree", ["--project_id", PROJECT_ID,
+    results.append(run_csv_and_json_case(
+        args, run_dir, expected, 5, python_path
+    ))
+    execute(6, "export_subtree", ["--project_id", PROJECT_ID,
             "--subtree_root", SUBTREE_ROOT, "--format", "json"],
             expected_text="scope=subtree", validator=validate_subtree)
-    execute(8, "verify_only", ["--project_id", PROJECT_ID, "--verify_only"],
+    execute(7, "verify_only", ["--project_id", PROJECT_ID, "--verify_only"],
             expected_text="完備性レポート", validator=validate_verify_only)
-    execute(9, "bra_sheets_roundtrip", ["--project_id", PROJECT_ID,
+    execute(8, "bra_sheets_roundtrip", ["--project_id", PROJECT_ID,
             "--format", "bra_sheets"], expected_text="BRAシート再構成",
             validator=validate_bra_sheets)
-    execute(10, "invalid_subtree", ["--project_id", PROJECT_ID,
+    execute(9, "invalid_subtree", ["--project_id", PROJECT_ID,
             "--subtree_root", "NONEXISTENT_NODE"],
             expected_text="subtree起点が見つかりません", validator=validate_no_outputs)
-    execute(11, "subtree_without_project", ["--subtree_root", SUBTREE_ROOT],
+    execute(10, "subtree_without_project", ["--subtree_root", SUBTREE_ROOT],
             expected_exit=2, expected_text="--subtree_root は --project_id と併用してください",
             validator=validate_no_outputs)
-    execute(12, "missing_selector", [], expected_exit=2,
+    execute(11, "missing_selector", [], expected_exit=2,
             expected_text="エクスポートは --project_id / --all / --subtree_root",
             validator=validate_no_outputs)
 
