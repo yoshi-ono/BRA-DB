@@ -3,5 +3,8 @@
 WholeBIF-Exporter/all_csv
 WholeBIF-Exporter/xlsx
 log
+import
 export
 *dump.sql
+test_logs
+__pycache__
