@@ -881,6 +881,35 @@ def skipped_case(run_dir, number, name, reason):
     }
 
 
+def should_continue_after_audit_failure(baseline, log_path):
+    import_succeeded = (
+        baseline["actual_exit_code"] == baseline["expected_exit_code"]
+        and baseline["expected_text_ok"]
+        and baseline["db_ok"]
+    )
+    if not import_succeeded or baseline["audit_ok"]:
+        return baseline["status"] == "PASS"
+
+    failure_count = (
+        (baseline.get("audit_result") or {}).get("stats", {}).get("failure_count", 0)
+    )
+    prompt = (
+        f"full CSV audit がFAILしました（不一致 {failure_count}件）。"
+        "後続のテストを実施しますか？ [y/N]: "
+    )
+    try:
+        answer = input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        answer = ""
+    should_continue = answer in {"y", "yes"}
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write("\n===== continuation decision =====\n")
+        log.write(f"answer: {answer or '(default)'}\n")
+        log.write(f"continue_after_audit_failure: {should_continue}\n")
+    return should_continue
+
+
 def main():
     args = parse_args()
     try:
@@ -937,7 +966,9 @@ def main():
             audit=lambda: audit_csv_to_sql(args, FIXTURE_DIR),
         )
         results.append(baseline)
-        state_ready = baseline["status"] == "PASS"
+        state_ready = should_continue_after_audit_failure(
+            baseline, run_dir / baseline["log"]
+        )
 
         duplicate_command = [*full_base, "--id_format", "none"]
         if state_ready:
