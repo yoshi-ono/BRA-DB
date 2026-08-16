@@ -350,21 +350,28 @@ def check_completeness(path, expected, scope="project"):
     return not differences, {"report": report, "differences": differences}
 
 
-def validate_list_projects(out_dir, expected):
-    path = out_dir / "list_projects.json"
-    if not path.is_file():
-        return False, {"error": "list_projects.jsonがありません"}
-    rows = json.loads(path.read_text(encoding="utf-8"))
+def _validate_list_project_rows(rows, expected):
     row = next((item for item in rows if item.get("project_id") == PROJECT_ID), None)
     ok = row is not None and row.get("project_kind") == "bra" and int(row.get("node_count", -1)) == len(expected["nodes"])
     return ok, {"target": row, "expected_node_count": len(expected["nodes"])}
 
 
-def validate_node_list(out_dir, expected_ids, expected):
-    path = out_dir / "list_nodes.csv"
+def validate_list_projects_csv(out_dir, expected):
+    path = out_dir / "list_projects.csv"
     if not path.is_file():
-        return False, {"error": "list_nodes.csvがありません"}
-    rows = read_dict_csv(path)
+        return False, {"error": "list_projects.csvがありません"}
+    return _validate_list_project_rows(read_dict_csv(path), expected)
+
+
+def validate_list_projects_json(out_dir, expected):
+    path = out_dir / "list_projects.json"
+    if not path.is_file():
+        return False, {"error": "list_projects.jsonがありません"}
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    return _validate_list_project_rows(rows, expected)
+
+
+def _validate_node_rows(rows, expected_ids, expected):
     actual_ids = {row["node_id"] for row in rows}
     differences = {
         "missing": sorted(expected_ids - actual_ids),
@@ -382,6 +389,21 @@ def validate_node_list(out_dir, expected_ids, expected):
             })
     differences["attributes"] = attribute_differences
     return not any(differences.values()), differences
+
+
+def validate_node_list_csv(out_dir, expected_ids, expected):
+    path = out_dir / "list_nodes.csv"
+    if not path.is_file():
+        return False, {"error": "list_nodes.csvがありません"}
+    return _validate_node_rows(read_dict_csv(path), expected_ids, expected)
+
+
+def validate_node_list_json(out_dir, expected_ids, expected):
+    path = out_dir / "list_nodes.json"
+    if not path.is_file():
+        return False, {"error": "list_nodes.jsonがありません"}
+    rows = json.loads(path.read_text(encoding="utf-8"))
+    return _validate_node_rows(rows, expected_ids, expected)
 
 
 def validate_csv_export(out_dir, expected):
@@ -444,7 +466,46 @@ def validate_json_export(out_dir, expected):
     return ok, result
 
 
-def validate_subtree(out_dir, expected):
+def _validate_subtree_data(node_ids, from_ids, connections_count, report_path, expected):
+    report_ok, report_result = check_completeness(report_path, expected, scope="subtree")
+    result = {
+        "node_missing": sorted(expected["subtree_ids"] - node_ids),
+        "node_extra": sorted(node_ids - expected["subtree_ids"]),
+        "edge_from_outside": sorted(from_ids - expected["subtree_ids"]),
+        "connections_count": connections_count,
+        "completeness": report_result,
+    }
+    ok = report_ok and not result["node_missing"] and not result["node_extra"] \
+        and not result["edge_from_outside"] and result["connections_count"] == 0
+    return ok, result
+
+
+def validate_subtree_csv(out_dir, expected):
+    tag = f"{PROJECT_ID}__{SUBTREE_ROOT}"
+    nodes_path = out_dir / f"{tag}_nodes.csv"
+    edges_path = out_dir / f"{tag}_edges.csv"
+    connections_path = out_dir / f"{tag}_connections.csv"
+    report_path = out_dir / f"{tag}_completeness.json"
+    missing = [
+        path.name for path in (nodes_path, edges_path, report_path)
+        if not path.is_file()
+    ]
+    if missing:
+        return False, {"missing_files": missing}
+    nodes = read_dict_csv(nodes_path)
+    edges = read_dict_csv(edges_path)
+    connections_count = len(read_dict_csv(connections_path)) \
+        if connections_path.is_file() else 0
+    return _validate_subtree_data(
+        {row["node_id"] for row in nodes},
+        {row["from"] for row in edges},
+        connections_count,
+        report_path,
+        expected,
+    )
+
+
+def validate_subtree_json(out_dir, expected):
     tag = f"{PROJECT_ID}__{SUBTREE_ROOT}"
     export_path = out_dir / f"{tag}_export.json"
     report_path = out_dir / f"{tag}_completeness.json"
@@ -453,17 +514,13 @@ def validate_subtree(out_dir, expected):
     data = json.loads(export_path.read_text(encoding="utf-8"))
     node_ids = {row["node_id"] for row in data.get("nodes", [])}
     from_ids = {row["from"] for row in data.get("edges", [])}
-    report_ok, report_result = check_completeness(report_path, expected, scope="subtree")
-    result = {
-        "node_missing": sorted(expected["subtree_ids"] - node_ids),
-        "node_extra": sorted(node_ids - expected["subtree_ids"]),
-        "edge_from_outside": sorted(from_ids - expected["subtree_ids"]),
-        "connections_count": len(data.get("connections", [])),
-        "completeness": report_result,
-    }
-    ok = report_ok and not result["node_missing"] and not result["node_extra"] \
-        and not result["edge_from_outside"] and result["connections_count"] == 0
-    return ok, result
+    return _validate_subtree_data(
+        node_ids,
+        from_ids,
+        len(data.get("connections", [])),
+        report_path,
+        expected,
+    )
 
 
 def validate_verify_only(out_dir, expected):
@@ -542,8 +599,10 @@ def run_case(args, run_dir, expected, number, name, command, expected_exit=0,
     }
 
 
-def run_csv_and_json_case(args, run_dir, expected, number, python_path):
-    name = "export_csv_and_json"
+def run_csv_and_json_case(
+    args, run_dir, expected, number, python_path, name, switches,
+    validators, expected_text,
+):
     out_dir = run_dir / f"{number:02d}_{name}"
     out_dir.mkdir(parents=True, exist_ok=False)
     log_path = run_dir / f"{number:02d}_{name}.log"
@@ -554,14 +613,11 @@ def run_csv_and_json_case(args, run_dir, expected, number, python_path):
     with log_path.open("w", encoding="utf-8") as log:
         log.write(f"case: {name}\nstarted_at: {started.isoformat()}\n")
         log.write(f"cwd: {ROOT}\nformats: csv, json\n")
-        for format_name, validator in (
-            ("csv", validate_csv_export),
-            ("json", validate_json_export),
-        ):
+        for format_name, validator in validators:
             format_out = out_dir / format_name
             command = [
                 *base_command(args, python_path, format_out),
-                "--project_id", PROJECT_ID,
+                *switches,
                 "--format", format_name,
             ]
             log.write(f"\n===== {format_name} command =====\n")
@@ -592,7 +648,7 @@ def run_csv_and_json_case(args, run_dir, expected, number, python_path):
                 log.write(f"\nTIMEOUT: {args.timeout}秒を超えました\n")
 
             exit_ok = not timed_out and return_code == 0
-            text_ok = "完備性レポート" in process_output
+            text_ok = expected_text in process_output
             validation_ok = True
             validation = None
             if exit_ok and text_ok:
@@ -654,23 +710,68 @@ def main():
         results.append(result)
 
     execute(1, "help", ["--help"], expected_text="--format {csv,json,bra_sheets}")
-    execute(2, "list_projects_json", ["--list", "projects", "--format", "json"],
-            validator=validate_list_projects)
-    execute(3, "list_nodes_csv", ["--list", "nodes", "--project_id", PROJECT_ID,
-            "--format", "csv"], validator=lambda out, exp: validate_node_list(
-                out, exp["node_ids"], exp
-            ))
-    execute(4, "list_nodes_requirement", ["--list", "nodes", "--project_id", PROJECT_ID,
-            "--role", "Requirement", "--format", "csv"],
-            validator=lambda out, exp: validate_node_list(
-                out, exp["roles"]["Requirement"], exp
-            ))
     results.append(run_csv_and_json_case(
-        args, run_dir, expected, 5, python_path
+        args, run_dir, expected, 2, python_path,
+        "list_projects_csv_and_json",
+        ["--list", "projects"],
+        (
+            ("csv", validate_list_projects_csv),
+            ("json", validate_list_projects_json),
+        ),
+        "Project一覧",
     ))
-    execute(6, "export_subtree", ["--project_id", PROJECT_ID,
-            "--subtree_root", SUBTREE_ROOT, "--format", "json"],
-            expected_text="scope=subtree", validator=validate_subtree)
+    results.append(run_csv_and_json_case(
+        args, run_dir, expected, 3, python_path,
+        "list_nodes_csv_and_json",
+        ["--list", "nodes", "--project_id", PROJECT_ID],
+        (
+            ("csv", lambda out, exp: validate_node_list_csv(
+                out, exp["node_ids"], exp
+            )),
+            ("json", lambda out, exp: validate_node_list_json(
+                out, exp["node_ids"], exp
+            )),
+        ),
+        "ノード一覧",
+    ))
+    results.append(run_csv_and_json_case(
+        args, run_dir, expected, 4, python_path,
+        "list_nodes_requirement_csv_and_json",
+        [
+            "--list", "nodes",
+            "--project_id", PROJECT_ID,
+            "--role", "Requirement",
+        ],
+        (
+            ("csv", lambda out, exp: validate_node_list_csv(
+                out, exp["roles"]["Requirement"], exp
+            )),
+            ("json", lambda out, exp: validate_node_list_json(
+                out, exp["roles"]["Requirement"], exp
+            )),
+        ),
+        "ノード一覧",
+    ))
+    results.append(run_csv_and_json_case(
+        args, run_dir, expected, 5, python_path,
+        "export_csv_and_json",
+        ["--project_id", PROJECT_ID],
+        (
+            ("csv", validate_csv_export),
+            ("json", validate_json_export),
+        ),
+        "完備性レポート",
+    ))
+    results.append(run_csv_and_json_case(
+        args, run_dir, expected, 6, python_path,
+        "export_subtree_csv_and_json",
+        ["--project_id", PROJECT_ID, "--subtree_root", SUBTREE_ROOT],
+        (
+            ("csv", validate_subtree_csv),
+            ("json", validate_subtree_json),
+        ),
+        "scope=subtree",
+    ))
     execute(7, "verify_only", ["--project_id", PROJECT_ID, "--verify_only"],
             expected_text="完備性レポート", validator=validate_verify_only)
     execute(8, "bra_sheets_roundtrip", ["--project_id", PROJECT_ID,
