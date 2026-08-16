@@ -13,6 +13,15 @@ import test_export_bra_nodes_db as target
 
 
 class TestExportIntegrationHelpers(unittest.TestCase):
+    def test_format_result_text_is_indented_across_lines(self):
+        text = target.format_result_text({
+            "status": "PASS",
+            "validation": {"missing": []},
+        })
+        self.assertGreater(len(text.splitlines()), 3)
+        self.assertIn('\n  "status": "PASS",\n', text)
+        self.assertIn('\n  "validation": {\n', text)
+
     def test_redact_command_masks_password(self):
         command = ["python3", "export_bra_nodes.py", "--password", "secret"]
         self.assertEqual(
