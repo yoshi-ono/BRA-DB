@@ -1,0 +1,444 @@
+"""import_bra_project.py の全CLIスイッチをモックで検証する副作用なしテスト。
+
+実行方法:
+    python3 -m unittest -v test_import_bra_project.py
+
+実DBへ接続して外部プロセスとして検証する場合:
+    source ../bra_db_profile.sh
+    python3 test_import_bra_project_db.py --dbname bra_db_v4_5
+"""
+
+import argparse
+import contextlib
+import io
+import sys
+import unittest
+from unittest.mock import MagicMock, call, patch
+
+import import_bra_project as target
+import test_import_bra_project_db as db_test
+
+
+class CLITestCase(unittest.TestCase):
+    """main() を実DBへ接続せず実行するための共通ヘルパー。"""
+
+    MINIMAL_BRA_ARGS = [
+        "--dir", "/tmp/csv",
+        "--project_id", "TEST_BRA",
+        "--roi_circuit_id", "ROI",
+        "--tlf", "Test function",
+        "--contributor", "Test Contributor",
+        "--user", "test_user",
+        "--password", "test_password",
+    ]
+
+    def run_cli(self, arguments):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with patch.object(sys, "argv", ["import_bra_project.py", *arguments]), \
+                patch.object(target, "import_project") as import_mock, \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            try:
+                target.main()
+            except SystemExit as exc:
+                return exc.code, import_mock, stdout.getvalue(), stderr.getvalue()
+        return 0, import_mock, stdout.getvalue(), stderr.getvalue()
+
+    def assert_cli_error(self, arguments):
+        code, import_mock, _, stderr = self.run_cli(arguments)
+        self.assertEqual(2, code)
+        import_mock.assert_not_called()
+        self.assertIn("error:", stderr)
+
+
+class TestCLIParsing(CLITestCase):
+    """argparseの必須値、既定値、全スイッチの伝播を検証する。"""
+
+    def test_minimal_bra_uses_all_defaults(self):
+        code, import_mock, _, _ = self.run_cli(self.MINIMAL_BRA_ARGS)
+
+        self.assertEqual(0, code)
+        import_mock.assert_called_once()
+        args, db_config = import_mock.call_args.args
+        self.assertEqual("/tmp/csv", args.dir)
+        self.assertEqual("TEST_BRA", args.project_id)
+        self.assertEqual("ROI", args.roi_circuit_id)
+        self.assertEqual("Test function", args.tlf)
+        self.assertEqual("Test Contributor", args.contributor)
+        self.assertEqual("bra", args.project_kind)
+        self.assertEqual("none", args.id_format)
+        self.assertFalse(args.replace)
+        self.assertFalse(args.allow_shrink)
+        self.assertFalse(args.cobrac_generated)
+        self.assertIsNone(args.roi_label)
+        self.assertIsNone(args.tlf_label)
+        self.assertIsNone(args.cultivate_source)
+        self.assertEqual({
+            "host": "localhost",
+            "port": 5432,
+            "dbname": "bradb",
+            "user": "test_user",
+            "password": "test_password",
+        }, db_config)
+
+    def test_all_switches_are_parsed_and_forwarded(self):
+        arguments = [
+            "--dir", "/data/import",
+            "--project_id", "TEST_BIF",
+            "--roi_circuit_id", "Neocortex",
+            "--tlf", "Optional BIF function",
+            "--project_kind", "bif",
+            "--replace",
+            "--allow_shrink",
+            "--id_format", "layer_first",
+            "--contributor", "Full Options User",
+            "--roi_label", "Neocortex label",
+            "--tlf_label", "Short TLF",
+            "--cobrac_generated",
+            "--cultivate_source", "HARVEST",
+            "--host", "db.example.test",
+            "--port", "5544",
+            "--dbname", "bra_test",
+            "--user", "bra_user",
+            "--password", "secret",
+        ]
+
+        code, import_mock, _, _ = self.run_cli(arguments)
+
+        self.assertEqual(0, code)
+        args, db_config = import_mock.call_args.args
+        self.assertEqual("/data/import", args.dir)
+        self.assertEqual("TEST_BIF", args.project_id)
+        self.assertEqual("Neocortex", args.roi_circuit_id)
+        self.assertEqual("Optional BIF function", args.tlf)
+        self.assertEqual("bif", args.project_kind)
+        self.assertTrue(args.replace)
+        self.assertTrue(args.allow_shrink)
+        self.assertEqual("layer_first", args.id_format)
+        self.assertEqual("Full Options User", args.contributor)
+        self.assertEqual("Neocortex label", args.roi_label)
+        self.assertEqual("Short TLF", args.tlf_label)
+        self.assertTrue(args.cobrac_generated)
+        self.assertEqual("HARVEST", args.cultivate_source)
+        self.assertEqual({
+            "host": "db.example.test",
+            "port": 5544,
+            "dbname": "bra_test",
+            "user": "bra_user",
+            "password": "secret",
+        }, db_config)
+
+    def test_bif_allows_tlf_to_be_omitted(self):
+        arguments = [
+            "--dir", "/tmp/csv",
+            "--project_id", "TEST_BIF",
+            "--roi_circuit_id", "ROI",
+            "--project_kind", "bif",
+            "--contributor", "Test Contributor",
+            "--user", "test_user",
+            "--password", "test_password",
+        ]
+
+        code, import_mock, _, _ = self.run_cli(arguments)
+
+        self.assertEqual(0, code)
+        args, _ = import_mock.call_args.args
+        self.assertIsNone(args.tlf)
+        self.assertEqual("bif", args.project_kind)
+
+    def test_bra_requires_tlf(self):
+        arguments = [arg for pair in zip(
+            self.MINIMAL_BRA_ARGS[::2], self.MINIMAL_BRA_ARGS[1::2]
+        ) if pair[0] != "--tlf" for arg in pair]
+        self.assert_cli_error(arguments)
+
+    def test_required_switches_are_enforced_individually(self):
+        required = {
+            "--dir", "--project_id", "--roi_circuit_id",
+            "--contributor", "--user", "--password",
+        }
+        for missing in sorted(required):
+            with self.subTest(missing=missing):
+                arguments = [arg for pair in zip(
+                    self.MINIMAL_BRA_ARGS[::2], self.MINIMAL_BRA_ARGS[1::2]
+                ) if pair[0] != missing for arg in pair]
+                self.assert_cli_error(arguments)
+
+    def test_each_choice_value_is_accepted(self):
+        cases = [
+            ("--project_kind", "bra"),
+            ("--project_kind", "bif"),
+            ("--id_format", "none"),
+            ("--id_format", "layer_first"),
+            ("--cultivate_source", "HARVEST"),
+            ("--cultivate_source", "GRAFT"),
+        ]
+        for switch, value in cases:
+            with self.subTest(switch=switch, value=value):
+                code, import_mock, _, _ = self.run_cli(
+                    [*self.MINIMAL_BRA_ARGS, switch, value]
+                )
+                self.assertEqual(0, code)
+                args, _ = import_mock.call_args.args
+                self.assertEqual(value, getattr(args, switch.removeprefix("--")))
+
+    def test_boolean_switch_combinations_are_accepted(self):
+        combinations = [
+            ([], False, False),
+            (["--replace"], True, False),
+            (["--allow_shrink"], False, True),
+            (["--replace", "--allow_shrink"], True, True),
+        ]
+        for switches, replace, allow_shrink in combinations:
+            with self.subTest(switches=switches):
+                code, import_mock, _, _ = self.run_cli(
+                    [*self.MINIMAL_BRA_ARGS, *switches]
+                )
+                self.assertEqual(0, code)
+                args, _ = import_mock.call_args.args
+                self.assertEqual(replace, args.replace)
+                self.assertEqual(allow_shrink, args.allow_shrink)
+
+    def test_invalid_choice_values_are_rejected(self):
+        for switch, value in [
+            ("--project_kind", "other"),
+            ("--id_format", "region_first"),
+            ("--cultivate_source", "UNKNOWN"),
+        ]:
+            with self.subTest(switch=switch):
+                self.assert_cli_error([*self.MINIMAL_BRA_ARGS, switch, value])
+
+    def test_non_integer_port_is_rejected(self):
+        self.assert_cli_error([*self.MINIMAL_BRA_ARGS, "--port", "not-a-port"])
+
+    def test_help_lists_every_switch(self):
+        code, import_mock, stdout, _ = self.run_cli(["--help"])
+
+        self.assertEqual(0, code)
+        import_mock.assert_not_called()
+        expected_switches = [
+            "--dir", "--project_id", "--roi_circuit_id", "--tlf",
+            "--project_kind", "--replace", "--allow_shrink", "--id_format",
+            "--contributor", "--roi_label", "--tlf_label",
+            "--cobrac_generated", "--cultivate_source", "--host", "--port",
+            "--dbname", "--user", "--password", "--help",
+        ]
+        for switch in expected_switches:
+            with self.subTest(switch=switch):
+                self.assertIn(switch, stdout)
+
+
+class ImportProjectTestCase(unittest.TestCase):
+    """import_project() の外部I/Oをすべてモックする共通基盤。"""
+
+    def make_args(self, **overrides):
+        values = {
+            "dir": "/data/import",
+            "project_id": "TEST_PROJECT",
+            "roi_circuit_id": "ROI",
+            "tlf": "Test function",
+            "contributor": "Test Contributor",
+            "roi_label": "ROI label",
+            "tlf_label": "TLF label",
+            "cobrac_generated": True,
+            "cultivate_source": "GRAFT",
+            "project_kind": "bra",
+            "id_format": "layer_first",
+            "replace": False,
+            "allow_shrink": False,
+        }
+        values.update(overrides)
+        return argparse.Namespace(**values)
+
+    def make_bundle(self, circuit_count=0, connection_count=0):
+        project = target.ProjectData(
+            project_id="TEST_PROJECT",
+            roi_circuit_id="ROI",
+            tlf_description="Test function",
+            contributor="Test Contributor",
+        )
+        circuits = [
+            target.LocalCircuitData(f"Circuit-{index}", "makeshift")
+            for index in range(circuit_count)
+        ]
+        connections = [
+            target.ConnectionData(f"Sender-{index}", f"Receiver-{index}")
+            for index in range(connection_count)
+        ]
+        return target.ProjectBundle(
+            project=project,
+            local_circuits=circuits,
+            connections=connections,
+        )
+
+    @contextlib.contextmanager
+    def mocked_import(self, bundle=None, existing_project=None):
+        bundle = bundle or self.make_bundle()
+        connection = MagicMock(name="connection")
+        cursor = MagicMock(name="cursor")
+        connection.cursor.return_value.__enter__.return_value = cursor
+        patches = {
+            "load": patch.object(target, "load_project_data", return_value=bundle),
+            "classify": patch.object(target, "classify_circuits"),
+            "validate": patch.object(target, "validate"),
+            "connect": patch.object(target.psycopg2, "connect", return_value=connection),
+            "existing": patch.object(
+                target, "_existing_project_key", return_value=existing_project
+            ),
+            "replace": patch.object(target, "replace_project_data"),
+            "write_sql": patch.object(target, "write_to_sql", return_value=101),
+            "write_age": patch.object(target, "write_to_age"),
+            "history": patch.object(target, "write_history"),
+            "log": patch.object(target, "write_import_log"),
+            "integrity": patch.object(target, "check_integrity", return_value=True),
+        }
+        started = {name: patcher.start() for name, patcher in patches.items()}
+        try:
+            yield started, connection, cursor, bundle
+        finally:
+            for patcher in reversed(list(patches.values())):
+                patcher.stop()
+
+
+class TestImportProjectSwitchBehavior(ImportProjectTestCase):
+    """CLI値が読込み・接続・置換処理へ届くことを検証する。"""
+
+    def test_metadata_and_format_switches_reach_loader(self):
+        args = self.make_args()
+        db_config = {
+            "host": "db.example.test", "port": 5544, "dbname": "bra_test",
+            "user": "test_user", "password": "test_password",
+        }
+
+        with self.mocked_import() as (mocks, _, _, _):
+            target.import_project(args, db_config)
+
+        mocks["load"].assert_called_once_with(
+            source="/data/import",
+            project_id="TEST_PROJECT",
+            roi_circuit_id="ROI",
+            tlf_description="Test function",
+            contributor="Test Contributor",
+            roi_label="ROI label",
+            tlf_label="TLF label",
+            cobrac_generated=True,
+            cultivate_source="GRAFT",
+            project_kind="bra",
+            id_format="layer_first",
+        )
+        mocks["classify"].assert_called_once_with(
+            mocks["load"].return_value, db_config
+        )
+        mocks["connect"].assert_called_once_with(**db_config)
+
+    def test_existing_project_requires_replace(self):
+        args = self.make_args(replace=False)
+
+        with self.mocked_import(existing_project=42) as (mocks, connection, _, _):
+            with self.assertRaisesRegex(RuntimeError, "--replace"):
+                target.import_project(args, {})
+
+        mocks["replace"].assert_not_called()
+        mocks["write_sql"].assert_not_called()
+        connection.close.assert_called_once_with()
+
+    def test_replace_forwards_allow_shrink(self):
+        for allow_shrink in (False, True):
+            with self.subTest(allow_shrink=allow_shrink):
+                args = self.make_args(replace=True, allow_shrink=allow_shrink)
+                with self.mocked_import(existing_project=42) as (
+                    mocks, _, cursor, bundle
+                ):
+                    target.import_project(args, {})
+
+                mocks["existing"].assert_not_called()
+                mocks["replace"].assert_called_once_with(
+                    cursor, bundle, allow_shrink=allow_shrink
+                )
+
+    def test_successful_import_runs_all_write_stages(self):
+        args = self.make_args(replace=False)
+
+        with self.mocked_import() as (mocks, connection, cursor, bundle):
+            target.import_project(args, {})
+
+        cursor.execute.assert_any_call('SET search_path = ag_catalog, "$user", public')
+        mocks["validate"].assert_called_once_with(bundle)
+        mocks["write_sql"].assert_called_once_with(cursor, bundle)
+        mocks["write_age"].assert_called_once_with(cursor, bundle)
+        mocks["history"].assert_called_once_with(cursor, bundle, 101)
+        mocks["log"].assert_called_once_with(
+            cursor, bundle, 101, source_path="/data/import", records_inserted=0
+        )
+        mocks["integrity"].assert_called_once_with(
+            cursor, "TEST_PROJECT", bundle
+        )
+        connection.close.assert_called_once_with()
+
+
+class TestReplaceSafety(ImportProjectTestCase):
+    """--allow_shrink が置換時の件数減少だけを解除することを検証する。"""
+
+    def test_shrink_is_rejected_without_allow_shrink(self):
+        bundle = self.make_bundle(circuit_count=1, connection_count=1)
+        cursor = MagicMock()
+
+        with patch.object(target, "_existing_project_key", return_value=42), \
+                patch.object(target, "_count_existing", return_value=(2, 2)):
+            with self.assertRaisesRegex(RuntimeError, "--allow_shrink"):
+                target.replace_project_data(cursor, bundle, allow_shrink=False)
+
+        cursor.execute.assert_not_called()
+
+    def test_allow_shrink_proceeds_with_replacement(self):
+        bundle = self.make_bundle(circuit_count=1, connection_count=1)
+        cursor = MagicMock()
+        cursor.fetchone.return_value = {"cnt": 0}
+
+        with patch.object(target, "_existing_project_key", return_value=42), \
+                patch.object(target, "_count_existing", return_value=(2, 2)):
+            target.replace_project_data(cursor, bundle, allow_shrink=True)
+
+        sql_texts = [entry.args[0] for entry in cursor.execute.call_args_list]
+        self.assertTrue(any("bradb_review_comments" in sql for sql in sql_texts))
+        self.assertTrue(any("DELETE FROM bradb_projects" in sql for sql in sql_texts))
+        self.assertIn(
+            call("DELETE FROM bradb_projects WHERE project_key = %s", (42,)),
+            cursor.execute.call_args_list,
+        )
+
+
+class TestFullCsvAuditHelpers(unittest.TestCase):
+    """DB統合テストの全CSVセル監査で使う正規化と差分検出を検証する。"""
+
+    def test_source_kind_normalizes_reference_and_known_ontology(self):
+        self.assertEqual("reference", db_test._source_kind("[Amit, 1994]"))
+        self.assertEqual("dhba", db_test._source_kind("DHBA"))
+        self.assertEqual("makeshift", db_test._source_kind("unknown"))
+
+    def test_connection_placeholder_is_normalized_to_null(self):
+        self.assertIsNone(db_test._connection_value("(No description)", placeholder=True))
+        self.assertEqual("=", db_test._connection_value("'=", relation=True))
+
+    def test_edge_targets_support_csv_semicolon_lists(self):
+        self.assertEqual(
+            ["U.ITC-ex", "U.ITC-in"],
+            db_test._edge_targets("U.ITC-ex;\nU.ITC-in;"),
+        )
+
+    def test_edge_comparison_reports_missing_and_extra_edges(self):
+        failures = []
+        db_test._compare_edges(
+            failures,
+            "SUBNODE",
+            [("R.Root", "U.Expected", 1)],
+            [("R.Root", "U.Unexpected", 1)],
+        )
+        self.assertEqual(2, len(failures))
+        self.assertTrue(any("不足" in failure["reason"] for failure in failures))
+        self.assertTrue(any("対応しない" in failure["reason"] for failure in failures))
+
+
+if __name__ == "__main__":
+    unittest.main()
