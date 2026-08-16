@@ -11,7 +11,9 @@
 import argparse
 import contextlib
 import io
+from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import MagicMock, call, patch
 
@@ -438,6 +440,51 @@ class TestFullCsvAuditHelpers(unittest.TestCase):
         self.assertEqual(2, len(failures))
         self.assertTrue(any("不足" in failure["reason"] for failure in failures))
         self.assertTrue(any("対応しない" in failure["reason"] for failure in failures))
+
+    def baseline_result(self, **overrides):
+        result = {
+            "status": "FAIL",
+            "actual_exit_code": 0,
+            "expected_exit_code": 0,
+            "expected_text_ok": True,
+            "db_ok": True,
+            "audit_ok": False,
+            "audit_result": {"stats": {"failure_count": 3}},
+        }
+        result.update(overrides)
+        return result
+
+    def test_audit_failure_continues_when_user_answers_yes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "baseline.log"
+            log_path.touch()
+            with patch("builtins.input", return_value="yes"):
+                self.assertTrue(db_test.should_continue_after_audit_failure(
+                    self.baseline_result(), log_path
+                ))
+            self.assertIn(
+                "continue_after_audit_failure: True",
+                log_path.read_text(encoding="utf-8"),
+            )
+
+    def test_audit_failure_defaults_to_not_continue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "baseline.log"
+            log_path.touch()
+            with patch("builtins.input", return_value=""):
+                self.assertFalse(db_test.should_continue_after_audit_failure(
+                    self.baseline_result(), log_path
+                ))
+
+    def test_non_audit_failure_does_not_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = Path(directory) / "baseline.log"
+            log_path.touch()
+            with patch("builtins.input") as input_mock:
+                self.assertFalse(db_test.should_continue_after_audit_failure(
+                    self.baseline_result(actual_exit_code=1), log_path
+                ))
+            input_mock.assert_not_called()
 
 
 if __name__ == "__main__":
