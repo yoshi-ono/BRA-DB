@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.5
+BRA-DB インポートスクリプト v3.6
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,20 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.6 (2026-08-17): 小野寺さん報告の2件を修正（不具合修正）
+        - FRGエッジ（SUBNODE / PROJECTS_TO / MAPS_TO_*）が1本も作成されていなかった。
+          MATCH句を2つ並べる書き方がこの環境のAGEで動作しないため。
+          カンマ区切りの単一MATCHに統一した（PROJECTSエッジだけが動いていたのは
+          そちらが元からカンマ形式だったため）。
+        - PROJECTS_TO の終端はFRG「Projected Circuits」列由来のCircuit IDであり、
+          node_id で照合していたため一致しようがなかった。circuit_id で照合する。
+        - node_id はプロジェクト内でのみ一意のため、エッジ照合を project_id で絞った。
+        - エッジ書き込みのログに種別ごとの内訳を出し、作成できなかったものを
+          エラーとして表示するようにした。整合性チェックにもエッジ本数の照合を追加。
+        - bradb_literature を ON CONFLICT DO NOTHING から DO UPDATE に変更。
+          文献はDOI単位の共有マスタのため --replace では削除しないが、
+          従来は既存レコードが更新されず extra 等が古いままだった。
+          ログも実際の新規／更新件数を出すようにした（従来は入力件数を表示していた）。
     v3.5 (2026-08-15): Projectシート第1表の解析（機能追加）
         - Projectシート第1表（Contributor / Project ID / List of contributors /
           Description / BRA version / Public Comment）を解析するようにした。
@@ -169,6 +183,7 @@ Phase 2: Google Sheets API入力（load_from_sheets()に切り替え）
 """
 
 import argparse
+import collections
 import csv
 import json
 import logging
@@ -1526,26 +1541,42 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             + "。共有語彙のため定義元以外からは書き換えません"
         )
 
+    n_lit_inserted = n_lit_updated = 0
     for lit in bundle.literatures:
         cur.execute("""
             INSERT INTO bradb_literature (
                 literature_id, doi, url, literature_type, bibtex, contributor,
                 extra, source_row_no
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (literature_id) DO NOTHING
+            ON CONFLICT (literature_id) DO UPDATE SET
+                doi             = EXCLUDED.doi,
+                url             = EXCLUDED.url,
+                literature_type = EXCLUDED.literature_type,
+                bibtex          = EXCLUDED.bibtex,
+                contributor     = EXCLUDED.contributor,
+                extra           = EXCLUDED.extra,
+                source_row_no   = EXCLUDED.source_row_no,
+                updated_at      = NOW()
+            RETURNING (xmax = 0) AS was_inserted
         """, (
             lit.literature_id, lit.doi, lit.alt_url,
             lit.literature_type, lit.bibtex, lit.contributor,
             json.dumps(lit.extra, ensure_ascii=False) if lit.extra else None,
             lit.source_row_no,
         ))
+        row = cur.fetchone()
+        if row and row["was_inserted"]:
+            n_lit_inserted += 1
+        else:
+            n_lit_updated += 1
         cur.execute("""
             INSERT INTO bradb_project_literature (project_key, literature_key, contributor)
             SELECT %s, literature_key, %s
             FROM bradb_literature WHERE literature_id = %s
             ON CONFLICT DO NOTHING
         """, (project_key, p.contributor, lit.literature_id))
-    logger.info(f"bradb_literature INSERT完了: {len(bundle.literatures)}件")
+    logger.info(f"bradb_literature 書き込み完了: 新規{n_lit_inserted}件 / 更新{n_lit_updated}件"
+                "（文献はDOI単位の共有マスタのため --replace では削除しない）")
 
     # --- v3.4: BRANodeの現在状態（SQL層が属性の正） ---
     for nd in bundle.nodes:
@@ -1775,57 +1806,93 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
         """)
     logger.info(f"PROJECTS（Connection） {len(bundle.connections)}件 INSERT完了")
 
+    # v3.6: 種別ごとの内訳と、作成できなかったエッジを明示する。
+    # 従来は合計件数だけを出しており、1本も作成されていなくても気づけなかった。
+    created, failed = collections.Counter(), collections.Counter()
     for edge in bundle.edges:
-        _write_edge(cur, edge)
-    logger.info(f"エッジ {len(bundle.edges)}件 INSERT完了")
+        if _write_edge(cur, edge, bundle.project.project_id):
+            created[edge.edge_type] += 1
+        else:
+            failed[edge.edge_type] += 1
+    total = sum(created.values())
+    detail = ", ".join(f"{k}={v}" for k, v in sorted(created.items())) or "なし"
+    logger.info(f"エッジ {total}/{len(bundle.edges)}件 INSERT完了（{detail}）")
+    if failed:
+        logger.error(
+            "エッジを作成できませんでした（"
+            + ", ".join(f"{k}={v}" for k, v in sorted(failed.items()))
+            + "）。始点・終端のノード／Circuitが未作成の可能性があります"
+        )
+        for e in bundle.edges:
+            if failed.get(e.edge_type):
+                logger.error(f"  例: {e.edge_type} {e.from_node_id} -> {e.to_node_id}")
+                failed[e.edge_type] = 0
 
 
-def _write_edge(cur, edge: BRAEdge) -> None:
-    """エッジ種別に応じてAGEにエッジを書き込む。
+def _write_edge(cur, edge: BRAEdge, project_id: str) -> str:
+    """エッジ種別に応じてAGEにエッジを書き込む。作成できた場合は種別、できなければ None を返す。
 
     マッチキー（node_id・circuit_id）とエッジプロパティはすべて Cypher リテラルとして
     Python 側で組み立てる（write_to_age と同じ理由）。
+
+    v3.6 での修正:
+      - MATCH を2つ並べる書き方をやめ、カンマ区切りの単一 MATCH にした。
+        この環境のAGEでは複数MATCH句が期待どおり動作せず、エッジが1本も
+        作成されていなかった（PROJECTS エッジだけが動いていたのは、
+        そちらがカンマ形式だったため）。
+      - PROJECTS_TO の終端は FRG「Projected Circuits」列由来の Circuit ID であり、
+        node_id ではない。circuit_id で照合し、見つからない場合のみ node_id を試す。
+      - node_id はプロジェクト内でのみ一意のため、project_id で絞り込む。
+        従来は他プロジェクトの同名ノードに接続しうる状態だった。
+      - 作成結果を返し、呼び出し側で種別ごとの件数を集計できるようにした。
     """
     from_id = _cypher_value(edge.from_node_id)
     to_id   = _cypher_value(edge.to_node_id)
+    pid     = _cypher_value(project_id)
+
+    def _run(cypher: str) -> int:
+        cur.execute(f"""
+            SELECT * FROM cypher('bradb_graph', $$
+                {cypher}
+            $$) AS (e agtype)
+        """)
+        return len(cur.fetchall())
 
     if edge.edge_type == "SUBNODE":
         props = _cypher_props({"order": edge.order})
-        cur.execute(f"""
-            SELECT * FROM cypher('bradb_graph', $$
-                MATCH (a:BRANode {{node_id: {from_id}}})
-                MATCH (b:BRANode {{node_id: {to_id}}})
-                CREATE (a)-[:SUBNODE {props}]->(b)
-            $$) AS (result agtype)
-        """)
+        n = _run(f"""MATCH (a:BRANode {{node_id: {from_id}, project_id: {pid}}}),
+                           (b:BRANode {{node_id: {to_id}, project_id: {pid}}})
+                     CREATE (a)-[e:SUBNODE {props}]->(b)
+                     RETURN e""")
 
     elif edge.edge_type == "PROJECTS_TO":
-        cur.execute(f"""
-            SELECT * FROM cypher('bradb_graph', $$
-                MATCH (a:BRANode {{node_id: {from_id}}})
-                MATCH (b {{node_id: {to_id}}})
-                CREATE (a)-[:PROJECTS_TO]->(b)
-            $$) AS (result agtype)
-        """)
+        # 終端はCircuit（Projected Circuits列）。見つからない場合のみBRANodeを試す。
+        n = _run(f"""MATCH (a:BRANode {{node_id: {from_id}, project_id: {pid}}}),
+                           (b {{circuit_id: {to_id}}})
+                     CREATE (a)-[e:PROJECTS_TO]->(b)
+                     RETURN e""")
+        if n == 0:
+            n = _run(f"""MATCH (a:BRANode {{node_id: {from_id}, project_id: {pid}}}),
+                               (b:BRANode {{node_id: {to_id}, project_id: {pid}}})
+                         CREATE (a)-[e:PROJECTS_TO]->(b)
+                         RETURN e""")
 
     elif edge.edge_type == "MAPS_TO_BIF":
-        cur.execute(f"""
-            SELECT * FROM cypher('bradb_graph', $$
-                MATCH (a:BRANode {{node_id: {from_id}}})
-                MATCH (b:BIFCircuit {{circuit_id: {to_id}}})
-                CREATE (a)-[:MAPS_TO_BIF]->(b)
-            $$) AS (result agtype)
-        """)
+        n = _run(f"""MATCH (a:BRANode {{node_id: {from_id}, project_id: {pid}}}),
+                           (b:BIFCircuit {{circuit_id: {to_id}}})
+                     CREATE (a)-[e:MAPS_TO_BIF]->(b)
+                     RETURN e""")
 
     elif edge.edge_type == "MAPS_TO_LOCAL":
-        # v3.0: U.ノードが参照する回路がWholeBIF未登録（Local）の場合の対応関係
-        cur.execute(f"""
-            SELECT * FROM cypher('bradb_graph', $$
-                MATCH (a:BRANode {{node_id: {from_id}}})
-                MATCH (b:LocalCircuit {{circuit_id: {to_id}}})
-                CREATE (a)-[:MAPS_TO_LOCAL]->(b)
-            $$) AS (result agtype)
-        """)
+        # v3.0: U.ノードが参照する回路が承認済みBIFに未登録（Local）の場合の対応関係
+        n = _run(f"""MATCH (a:BRANode {{node_id: {from_id}, project_id: {pid}}}),
+                           (b:LocalCircuit {{circuit_id: {to_id}}})
+                     CREATE (a)-[e:MAPS_TO_LOCAL]->(b)
+                     RETURN e""")
+    else:
+        return None
+
+    return edge.edge_type if n else None
 
 
 # =============================================================================
@@ -2095,6 +2162,27 @@ def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> boo
                 "Sender/ReceiverのCircuit頂点が未作成だとエッジが作られません"
             )
             ok = False
+
+    # --- FRGエッジ: AGE層の実件数と照合する ---
+    # v3.6: 従来はエッジ本数を検査しておらず、1本も作成されていなくても通過していた。
+    if bundle.edges:
+        expected_edges = collections.Counter(e.edge_type for e in bundle.edges)
+        pid_lit = _cypher_value(bundle.project.project_id)
+        for etype, expected in sorted(expected_edges.items()):
+            cur.execute(f"""
+                SELECT cnt::text::int AS cnt
+                FROM cypher('bradb_graph', $$
+                    MATCH (a:BRANode {{project_id: {pid_lit}}})-[e:{etype}]->()
+                    RETURN count(e)
+                $$) AS (cnt agtype)
+            """)
+            actual = cur.fetchone()["cnt"]
+            logger.info(f"エッジ照合 {etype}: 期待={expected}, AGE={actual}")
+            if actual != expected:
+                logger.error(
+                    f"整合性チェック失敗（{etype}）: 期待={expected}, AGE={actual}"
+                )
+                ok = False
 
     # --- BRANode: SQL層（属性の正）との照合 ---
     if bundle.nodes:
