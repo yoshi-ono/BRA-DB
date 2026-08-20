@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.6
+BRA-DB インポートスクリプト v3.7
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,13 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.7 (2026-08-18): 列挙式カラムの区切り文字を修正（不具合修正）
+        - BRAシートの列挙式は「要素ごとの末尾に ';' を付加する」仕様だが、
+          カンマ区切りとして解釈していた。このため Subnodes / Projected Circuits /
+          Sub-Circuits の複数要素がすべて1要素として扱われ、
+          SUBNODE / PROJECTS_TO エッジが作成できなかった。
+          例: "U.ITC-ex;\nU.ITC-in;" → 従来は1件、正しくは2件。
+        - 3箇所に散っていた分割処理を _split_enumerated() に集約した。
     v3.6 (2026-08-17): 小野寺さん報告の2件を修正（不具合修正）
         - FRGエッジ（SUBNODE / PROJECTS_TO / MAPS_TO_*）が1本も作成されていなかった。
           MATCH句を2つ並べる書き方がこの環境のAGEで動作しないため。
@@ -304,6 +311,21 @@ FRG_MAPPED_COLS = {
 REFERENCES_MAPPED_COLS = {
     0: "literature_id", 1: "doi", 2: "url", 3: "literature_type", 4: "bibtex",
 }
+
+
+def _split_enumerated(raw: str) -> list:
+    """BRAシートの列挙式カラムを要素のリストに分解する。
+
+    仕様: 要素ごとの末尾に ';' を付加する。
+        例) "U.ITC-ex;\nU.ITC-in;" → ["U.ITC-ex", "U.ITC-in"]
+
+    セル内改行も区切りとして扱う。カンマも区切りに含めるのは、
+    ';' 導入前に作られたデータとの互換のため（Node ID・Circuit ID に
+    カンマは現れないため、誤分割の懸念はない）。
+    """
+    if not raw:
+        return []
+    return [t for t in (x.strip() for x in re.split(r"[;\n\r,]+", raw)) if t]
 
 
 def _extra_from_row(row: list, header: list, mapped: dict) -> Optional[dict]:
@@ -885,7 +907,7 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
             is_uniform = uniform_val in ("1", "1.0", "true", "yes")
 
             sub_str = _safe_get(row, COL_CIR_SUB_CIRCUITS, "")
-            sub_circuit_ids = [s.strip() for s in sub_str.split(",") if s.strip()] or None
+            sub_circuit_ids = _split_enumerated(sub_str) or None
 
             graph_order_str = _safe_get(row, COL_CIR_GRAPH_ORDER, "")
             try:
@@ -1100,9 +1122,7 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
 
             # SUBNODEエッジ（AD列: Subnodes）
             subnodes_str = _safe_get(row, COL_FRG_SUBNODES, "")
-            for order_idx, sub_id in enumerate(
-                [s.strip() for s in subnodes_str.split(",") if s.strip()]
-            ):
+            for order_idx, sub_id in enumerate(_split_enumerated(subnodes_str)):
                 edges.append(BRAEdge(
                     edge_type="SUBNODE",
                     from_node_id=node_id,
@@ -1129,7 +1149,7 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
 
             # PROJECTS_TOエッジ（AF列: Projected Circuits）
             projected_str = _safe_get(row, COL_FRG_PROJECTED, "")
-            for target_id in [s.strip() for s in projected_str.split(",") if s.strip()]:
+            for target_id in _split_enumerated(projected_str):
                 edges.append(BRAEdge(
                     edge_type="PROJECTS_TO",
                     from_node_id=node_id,
