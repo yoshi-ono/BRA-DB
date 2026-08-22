@@ -35,10 +35,10 @@ if [ "$MODE" = "1" ]; then
           if [ -n "$PROJECT_ID" ]; then
             CMD_ARGS+=(--project_id "$PROJECT_ID")
           fi
-          read -r -p "全node_roleを出力しますか？ 既定は Requirement（R.）のみ [y/N]: " ALL_ROLES
-          case "$ALL_ROLES" in
+          read -r -p "Requirement（R.）のみに絞り込みますか？ 既定は全node_role [y/N]: " REQUIREMENT_ONLY
+          case "$REQUIREMENT_ONLY" in
             y|Y)
-              CMD_ARGS+=(--all_roles)
+              CMD_ARGS+=(--role Requirement)
               ;;
           esac
         fi
@@ -53,6 +53,10 @@ else
   read -r -p "project_id を指定してください（空欄で全プロジェクト）: " PROJECT_ID
   if [ -n "$PROJECT_ID" ]; then
     CMD_ARGS=(--project_id "$PROJECT_ID")
+    read -r -p "subtree_root の Node ID を指定してください（空欄でプロジェクト全体）: " SUBTREE_ROOT
+    if [ -n "$SUBTREE_ROOT" ]; then
+      CMD_ARGS+=(--subtree_root "$SUBTREE_ROOT")
+    fi
   else
     CMD_ARGS=(--all)
   fi
