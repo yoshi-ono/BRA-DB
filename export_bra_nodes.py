@@ -1,6 +1,6 @@
 """
 export_bra_nodes.py
-BRA-DB 全BRA Node 出力・完備性検証プログラム v0.7
+BRA-DB 全BRA Node 出力・完備性検証プログラム v0.8
 
 目的:
     import_bra_project.py の逆向き処理。BRA-DB（PostgreSQL + Apache AGE）から
@@ -42,6 +42,10 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.7
     - import_bra_project.py v3.1 / bradb_ddl_v4.sql + bradb_migration_v4_to_v41.sql を前提とする。
 
 変更履歴:
+    v0.8 (2026-08-18): Circuit包含関係の出力に対応（機能追加）
+        - HAS_SUBCIRCUIT エッジ（Circuit → Sub-Circuit）を出力に含める。
+          import v3.8 で追加されたもので、従来はSQL層のJSONB配列としてのみ
+          保持されグラフ探索できなかった。
     v0.7 (2026-08-15): --list nodes の既定と取得元を修正（不具合修正）
         - --list nodes が既定で node_role='Requirement' に絞っており、
           出力が R.XXXX だけになっていた。既定を全ロールに変更し、
@@ -360,6 +364,27 @@ def export_projects_edges(cur, project_id: str) -> list:
         rec.update({c: r[c] for c in CONNECTION_COLS})
         out.append(rec)
     logger.info("Connection（bradb_connections）: %d件", len(out))
+    return out
+
+
+def export_subcircuit_edges(cur, project_id: str) -> list:
+    """HAS_SUBCIRCUIT（Circuit → Sub-Circuit の包含関係）を取得する。
+
+    包含は木ではなくDAG（同一Circuitが複数の親に属しうる）。
+    当該プロジェクトが定義したCircuitを親とするエッジに限定する。
+    """
+    lit = _cypher_value(project_id)
+    cur.execute(f"""
+        SELECT * FROM cypher('{GRAPH_NAME}', $$
+            MATCH (p)-[e:HAS_SUBCIRCUIT]->(c)
+            WHERE p.origin_project_id = {lit}
+            RETURN p.circuit_id, c.circuit_id, e['order']
+        $$) AS (parent agtype, child agtype, ord agtype)
+    """)
+    out = [{"edge_type": "HAS_SUBCIRCUIT",
+            "from": agt(r["parent"]), "to": agt(r["child"]), "prop": agt(r["ord"])}
+           for r in cur.fetchall()]
+    logger.info("HAS_SUBCIRCUIT（Circuit包含）: %d件", len(out))
     return out
 
 
@@ -822,6 +847,10 @@ def export_one(cur, project_id, outdir, fmt, verify_only, subtree_root=None) -> 
     # v0.4: Circuit間の投射（Connectionsシート由来）。BRANode起点の辺とは独立。
     # 部分木スコープではFRGの一部しか見ていないため、Circuit全体の投射は出力しない。
     projects_edges = [] if subtree_root else export_projects_edges(cur, project_id)
+
+    # v0.8: Circuit の包含関係。BRANode起点の辺とは独立。
+    if not subtree_root:
+        edges = edges + export_subcircuit_edges(cur, project_id)
 
     bif_ids = sorted({e["to"] for e in edges
                       if e["edge_type"] == "MAPS_TO_BIF" and e["to"]})
