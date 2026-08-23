@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.7
+BRA-DB インポートスクリプト v3.9
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,36 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.9 (2026-08-19): テンプレート実物との照合による列位置バグ修正（不具合修正）
+        - 全シートをヘッダー名解決に統一した。従来 Connections のみで、
+          Circuits・References・FRG は固定インデックスだった。
+        - Circuits: transmitter が "Super Class" を、modulation_type が Transmitter の値を
+          読んでいた（テンプレートに Super Class 列が追加され2列ずれていた）。
+          Transmitter の値は modulation_type の CHECK 制約に違反するため、
+          実データでは取り込みが失敗する状態だった。
+        - References: doi が "Doc. Link"、alt_url が "BibTex link"、
+          literature_type が DOI を読んでいた。CHECK 制約がないため
+          誤った値が静かに格納されていた。
+        - 従来まったく取り込まれていなかった列を追加:
+          Circuits の Size / Output Semantics (0) / Physiological Data / Comments /
+          Super Class、References の Title / Authors / Journal names、
+          FRG の Region Category / Interface / Implementation。
+        - Capability&Mechanism の区切りが実テンプレートでは2つあり、
+          3つ目（粗い符号化スキームでの機構）が implementation に紛れ込んでいた。
+        - 分割後半は Mechanism であり Implementation とは別概念のため
+          （BRA Data Review Manual 表8）、mechanism として分離した。
+          implementation は FRGシートの実列から読む。
+        - エラーコードの引用を Error Code List（マスター）と照合して修正:
+          128→120（Collection時のSub-Circuits未記載）、205→203（Senderが非Uniform）。
+          421 は「BIF Image記載の出力先と不一致」で意味が異なるため引用を取り下げた。
+    v3.8 (2026-08-18): Circuit の包含関係をグラフ化（機能追加）
+        - HAS_SUBCIRCUIT エッジ（Circuit → Sub-Circuit）を追加。
+          従来 sub_circuit_ids は SQL層のJSONB配列としてのみ保持され、
+          AGE層に包含関係のエッジが存在しなかった。このため
+          「領野Circuitを構成する層Circuit」をグラフ探索で辿れなかった。
+          例: A8m_L -[:HAS_SUBCIRCUIT]-> L3.A8m_L
+        - 包含関係は木ではなくDAG（同一Circuitが複数の親に属しうる）ため、
+          エッジは親子ごとに独立して作成する。
     v3.7 (2026-08-18): 列挙式カラムの区切り文字を修正（不具合修正）
         - BRAシートの列挙式は「要素ごとの末尾に ';' を付加する」仕様だが、
           カンマ区切りとして解釈していた。このため Subnodes / Projected Circuits /
@@ -219,69 +249,39 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 
 # FRGシートの列番号（付録E: FRGシート手動入力列）
-COL_FRG_NODE_ID          = 28   # AC(29): Node ID
-COL_FRG_SUBNODES         = 29   # AD(30): Subnodes
-COL_FRG_CIRCUIT_ID       = 30   # AE(31): Circuit ID（U.ノードのMAPS_TO_BIF先）
-COL_FRG_PROJECTED        = 31   # AF(32): Projected Circuits（PROJECTS_TOエッジ）
-COL_FRG_CAPABILITY       = 52   # BA(53): Capability&Mechanism
-COL_FRG_REQUIREMENTS     = 60   # BI(61): Requirements
-COL_FRG_OUTPUT_SEMANTICS = 62   # BK(63): Output Semantics
-COL_FRG_COMMENTS         = 64   # BM(65): Comments
 
 # Circuitsシートの列番号（付録E: Circuitsシート手動入力列）
-COL_CIR_CIRCUIT_ID       = 0    # A(1):  Circuit ID
-COL_CIR_SOURCE_OF_ID     = 1    # B(2):  Source of ID
-COL_CIR_NAMES            = 2    # C(3):  Names
-COL_CIR_GRAPH_ORDER      = 3    # D(4):  DHBA graph_order
-COL_CIR_SUB_CIRCUITS     = 18   # S(19): Sub-Circuits
-COL_CIR_TRANSMITTER      = 19   # T(20): Transmitter
-COL_CIR_UNIFORM          = 20   # U(21): Uniform
-COL_CIR_MODULATION_TYPE  = 21   # V(22): Functional form Type
-COL_CIR_CONTRIBUTOR      = 27   # AB(28): Contributor
-COL_CIR_PROJECT_ID       = 28   # AC(29): Project ID
 
 # Referencesシートの列番号
-COL_REF_ID               = 0    # Reference ID
-COL_REF_DOI              = 1    # DOI
-COL_REF_ALT_URL          = 2    # Alternative URL
-COL_REF_LIT_TYPE         = 3    # Literature Type
-COL_REF_BIBTEX           = 4    # BibTeX
 
 # Capability&Mechanismの区切り文字（オントロジー文書 5.6節）
-# Connectionsシートの列は、付録Eの記載と実テンプレートで食い違うため
-# （実測で relation 等が7列ずれていた）、固定インデックスに頼らず
-# ヘッダー行の列名から解決する。下表は実テンプレート（YT25ITc…）で確認した
-# デフォルト位置で、ヘッダーが取得できない場合のフォールバックに用いる。
-#   0: Sender Circuit ID (sCID)          ★
-#   1: sCID relation                     ★（粒度関係）
-#   2: Notation of sCID in Literature
-#   3: Receiver Circuit ID (rCID)        ★
-#   4: rCID relation                     ★（粒度関係）
-#   5: Notation of rCID in Literature
-#   7: Comments
-#   8: Reference ID                      ★
-#   9: Taxon / 10: Measurement method
-#  11: Pointers on literature / 12: Pointers on figure
-#  30: Contributor                       ★
-# 各列は「ヘッダー名に含まれる語」で照合する（先に一致した列を採用）。
+# BRAシートの列は、付録Eの記載と実テンプレート（Template-v2-3.bra）で食い違う。
+# 実測でConnectionsのrelationが7列、CircuitsのTransmitterが2列、
+# ReferencesのDOIが2列ずれていたため、固定インデックスに頼らず
+# ヘッダー行の列名から解決する。fallback はヘッダーが取得できない場合のみ使う。
+#
+# 照合規則: ヘッダー名を小文字化し、matcher のいずれかを含む「まだ未割当の最初の列」を採る。
+# 相対順序を保つため、同名を含む列が複数あっても先頭から順に割り当てられる
+# （例: Connections の "Reference ID" と "[Reference ID]"）。
+
+# --- Connections（実テンプレート 42列）---
 CON_COLUMN_MATCHERS = [
     ("sender",        ("sender circuit",)),
     ("s_relation",    ("scid relation", "sender relation")),
+    ("s_notation",    ("notation of scid", "notation of sender")),
     ("receiver",      ("receiver circuit",)),
     ("r_relation",    ("rcid relation", "receiver relation")),
-    ("s_notation",    ("notation of scid", "notation of sender")),
     ("r_notation",    ("notation of rcid", "notation of receiver")),
     ("size",          ("size",)),
+    ("comments",      ("comment",)),
     ("reference_id",  ("reference id",)),
-    ("in_depth",      ("in-depth literature", "in depth literature")),
     ("taxon",         ("taxon",)),
     ("measurement",   ("measurement method",)),
     ("pointers_lit",  ("pointers on literature",)),
     ("pointers_fig",  ("pointers on figure",)),
-    ("comments",      ("comment",)),
+    ("in_depth",      ("in-depth literature", "in depth literature")),
     ("contributor",   ("contributor",)),
 ]
-# フォールバック（ヘッダーが無い/壊れている場合のみ使用）
 CON_FALLBACK = {
     "sender": 0, "s_relation": 1, "s_notation": 2,
     "receiver": 3, "r_relation": 4, "r_notation": 5,
@@ -289,30 +289,87 @@ CON_FALLBACK = {
     "pointers_lit": 11, "pointers_fig": 12, "in_depth": 13, "contributor": 30,
 }
 
-# Relation記号（オントロジー 4.2.3・粒度関係）
-#   =  exactMatch : Circuit ID = 文献記載回路
-#   <  isPartOf   : Circuit ID ⊂ 文献記載（文献が粗い）
-#   >  hasPart    : Circuit ID ⊃ 文献記載（文献が細かい）
-# スプレッドシートでは先頭にアポストロフィを付けて "'=" と入力されるため、
-# 正規化時に先頭のアポストロフィを除去する。
+# --- Circuits（実テンプレート 29列）---
+# v3.9: 付録Eは T(20)=Transmitter / V(22)=Functional form Type としているが、
+# 実テンプレートは T(20)=Super Class / V(22)=Transmitter / W(23)=Modulation Type。
+# 従来の固定インデックスは transmitter に "Super Class" を、
+# modulation_type に Transmitter の値を読み込んでいた（CHECK制約違反の原因）。
+CIR_COLUMN_MATCHERS = [
+    ("circuit_id",        ("circuit id",)),
+    ("source_of_id",      ("source of id",)),
+    ("names",             ("names",)),
+    ("graph_order",       ("graph_order", "graph order")),
+    ("sub_circuits",      ("sub-circuits", "sub circuits")),
+    ("super_class",       ("super class",)),
+    ("uniform",           ("uniform",)),
+    ("transmitter",       ("transmitter",)),
+    ("modulation_type",   ("modulation type", "functional form type")),
+    ("size",              ("size",)),
+    ("output_semantics_0",("output semantics",)),
+    ("physiological_data",("physiological data",)),
+    ("comments",          ("comments",)),
+    ("contributor",       ("contributor",)),
+    ("project_id",        ("project id",)),
+]
+CIR_FALLBACK = {
+    "circuit_id": 0, "source_of_id": 1, "names": 2, "graph_order": 3,
+    "sub_circuits": 18, "super_class": 19, "uniform": 20, "transmitter": 21,
+    "modulation_type": 22, "size": 23, "output_semantics_0": 24,
+    "physiological_data": 25, "comments": 26, "contributor": 27, "project_id": 28,
+}
+
+# --- References（実テンプレート 23列）---
+# v3.9: 従来は DOI に "Doc. Link"（値 "DOC"）、alt_url に "BibTex link"（値 "BIB"）、
+# literature_type に DOI を読み込んでいた。
+REF_COLUMN_MATCHERS = [
+    ("literature_id",   ("reference id",)),
+    ("doc_link",        ("doc. link", "doc link")),
+    ("bibtex_link",     ("bibtex link",)),
+    ("doi",             ("doi",)),
+    ("bibtex",          ("bibtex",)),
+    ("literature_type", ("litterature type", "literature type")),
+    ("type",            ("type",)),
+    ("authors",         ("authors",)),
+    ("title",           ("title",)),
+    ("journal_name",    ("journal names", "journal name")),
+    ("alt_url",         ("alternative url",)),
+    ("contributor",     ("contributor",)),
+    ("project_id",      ("project id",)),
+]
+REF_FALLBACK = {
+    "literature_id": 0, "doc_link": 1, "bibtex_link": 2, "doi": 3, "bibtex": 4,
+    "literature_type": 5, "type": 6, "authors": 7, "title": 8, "journal_name": 9,
+    "alt_url": 10, "contributor": 11, "project_id": 12,
+}
+
+# --- FRG（実テンプレート 76列）---
+# 前半（0-27）はCircuit側の転記列で、Node ID(28)以降がFRG本体。
+# 同名の列（Circuit ID・Comments 等）が前半にもあるため、
+# 誤照合を避けて FRG本体の開始位置以降のみを探索する。
+FRG_BODY_START = 28
+FRG_COLUMN_MATCHERS = [
+    ("node_id",          ("node id",)),
+    ("subnodes",         ("subnodes",)),
+    ("circuit_id",       ("circuit id",)),
+    ("projected",        ("projected circuits",)),
+    ("region_category",  ("region category",)),
+    ("interface",        ("interface",)),
+    ("implementation",   ("implementation",)),
+    ("capability",       ("capability&mechanism", "capability & mechanism")),
+    ("requirements",     ("requirements",)),
+    ("output_semantics", ("output semantics",)),
+    ("comments",         ("comments",)),
+]
+FRG_FALLBACK = {
+    "node_id": 28, "subnodes": 29, "circuit_id": 30, "projected": 31,
+    "region_category": 49, "interface": 50, "implementation": 51,
+    "capability": 52, "requirements": 60, "output_semantics": 62, "comments": 64,
+}
+
 VALID_RELATION_SYMBOLS = {"=", "<", ">"}
 
 # 各シートで取り込みが解釈する列（列index → DB列名）。
 # ここに無い列は extra JSONB に保持され、シート復元時に元の位置へ戻される。
-CIRCUITS_MAPPED_COLS = {
-    0: "circuit_id", 1: "source_of_id", 2: "names", 3: "graph_order",
-    18: "sub_circuit_ids", 19: "transmitter", 20: "is_uniform",
-    21: "modulation_type", 27: "contributor", 28: "__project_id__",
-}
-FRG_MAPPED_COLS = {
-    28: "node_id", 29: "__subnodes__", 30: "circuit_id", 31: "__projected__",
-    52: "capability", 60: "requirements", 62: "output_semantics", 64: "comments",
-}
-REFERENCES_MAPPED_COLS = {
-    0: "literature_id", 1: "doi", 2: "url", 3: "literature_type", 4: "bibtex",
-}
-
-
 def _split_enumerated(raw: str) -> list:
     """BRAシートの列挙式カラムを要素のリストに分解する。
 
@@ -349,7 +406,11 @@ def _read_header(filepath: str) -> list:
         return next(csv.reader(f), []) or []
 
 
+# Capability&Mechanism 列の区切り（実テンプレート Template-v2-3.bra）。
+# v3.9: 実テンプレートでは区切りが2つある。従来は1つ目しか扱っておらず、
+# 3つ目の部分（粗い符号化スキームでの機構）が implementation に紛れ込んでいた。
 CAPABILITY_MECHANISM_DELIMITER = "<<mechanism to realize the capability>>"
+CODING_SCHEME_DELIMITER        = "<<mechanism realized by grainest coding scheme>>"
 
 # Node IDプレフィックスからnode_roleへのマッピング（オントロジー文書 5.1節）
 NODE_ROLE_MAP = {
@@ -395,7 +456,8 @@ class BRANode:
     """BRAノード（HCD/FRG統合ノード）"""
     node_id: str
     project_id: str
-    node_role: str                           # Requirement / Capability / Unit / Assembly
+    node_role: str
+    mechanism: Optional[str] = None         # Capability&Mechanism の後半（Implementationとは別）                           # Requirement / Capability / Unit / Assembly
     capability: Optional[str] = None        # BA列のCapability部分
     requirements: Optional[str] = None      # BI(61)列
     output_semantics: Optional[str] = None  # BK(63)列
@@ -432,6 +494,12 @@ class LocalCircuitData:
     contributor: Optional[str] = None
     # v3.1 追加
     circuit_kind: str = "local"                  # local / bif
+    # v3.9: DDL v4 に列があるのに従来取り込まれていなかった項目
+    size: Optional[str] = None
+    output_semantics_0: Optional[str] = None
+    physiological_data: Optional[str] = None
+    comments: Optional[str] = None
+    super_class: Optional[list] = None           # Super Class（テンプレート実列・エラー124）
     extra: Optional[dict] = None                 # 解釈しない列（列名→値）
     source_row_no: Optional[int] = None
     region: Optional[str] = None                 # 所属領野（例: A8m_L）
@@ -482,6 +550,10 @@ class LiteratureData:
     alt_url: Optional[str] = None
     literature_type: Optional[str] = None
     bibtex: Optional[str] = None
+    # v3.9: 従来まったく取り込まれていなかった書誌情報
+    title: Optional[str] = None
+    authors: Optional[str] = None
+    journal_name: Optional[str] = None
     extra: Optional[dict] = None             # 解釈しない列（列名→値）
     source_row_no: Optional[int] = None
 
@@ -604,22 +676,22 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
 
     # v3.4: シート復元のため、列順とDB列対応を保持する。
     # 各行の値そのものは本体テーブル（明示列 + extra JSONB）に入る。
+    # v3.9: 全シートをヘッダー名解決に統一したため、対応表もリゾルバから作る。
     sheet_headers = {}
-    for sheet, path, mapped in (
-        ("references",  ref_path, REFERENCES_MAPPED_COLS),
-        ("circuits",    cir_path, CIRCUITS_MAPPED_COLS),
-        ("frg",         frg_path, FRG_MAPPED_COLS),
+    for sheet, path, resolver in (
+        ("references",  ref_path, _resolve_reference_columns),
+        ("circuits",    cir_path, _resolve_circuit_columns),
+        ("connections", con_path, _resolve_connection_columns),
+        ("frg",         frg_path, _resolve_frg_columns),
     ):
         if os.path.exists(path):
-            sheet_headers[sheet] = {"columns": _read_header(path),
-                                    "mapped": {str(k): v for k, v in mapped.items()}}
-    if os.path.exists(con_path):
-        con_header = _read_header(con_path)
-        con_map = _resolve_connection_columns(con_header)
-        sheet_headers["connections"] = {
-            "columns": con_header,
-            "mapped": {str(i): k for k, i in con_map.items()},
-        }
+            hdr = _read_header(path)
+            resolved = resolver(hdr)
+            sheet_headers[sheet] = {
+                "columns": hdr,
+                "mapped": {str(i): k for k, i in resolved.items()},
+            }
+
     # Projectシートは縦持ちで複数の表が積まれた構造のため、行＝エンティティに写せない。
     # 生の行列としてそのまま保持する。
     sheet_meta_rows = []
@@ -837,20 +909,25 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
         header = next(reader, None) or []
+        col = _resolve_reference_columns(header)
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
-            lit_id = _safe_get(row, COL_REF_ID)
+            lit_id = _safe_get(row, col["literature_id"])
             if not lit_id:
                 continue
             literatures.append(LiteratureData(
                 literature_id=lit_id,
-                doi=_safe_get(row, COL_REF_DOI) or None,
-                alt_url=_safe_get(row, COL_REF_ALT_URL) or None,
-                literature_type=_safe_get(row, COL_REF_LIT_TYPE) or None,
-                bibtex=_safe_get(row, COL_REF_BIBTEX) or None,
+                doi=_blank_if_placeholder(_safe_get(row, col["doi"])),
+                alt_url=_blank_if_placeholder(_safe_get(row, col["alt_url"])),
+                literature_type=_blank_if_placeholder(_safe_get(row, col["literature_type"])),
+                bibtex=_safe_get(row, col["bibtex"]) or None,
+                # v3.9: 従来まったく取り込まれていなかった書誌情報
+                title=_blank_if_placeholder(_safe_get(row, col["title"])),
+                authors=_blank_if_placeholder(_safe_get(row, col["authors"])),
+                journal_name=_blank_if_placeholder(_safe_get(row, col["journal_name"])),
                 contributor=contributor,
-                extra=_extra_from_row(row, header, REFERENCES_MAPPED_COLS),
+                extra=_extra_from_row(row, header, set(col.values())),
                 source_row_no=i + 1,
             ))
     if review_endline:
@@ -893,23 +970,24 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
         header = next(reader, None) or []
+        col = _resolve_circuit_columns(header)
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
-            circuit_id = _safe_get(row, COL_CIR_CIRCUIT_ID)
+            circuit_id = _safe_get(row, col["circuit_id"])
             if not circuit_id:
                 continue
             # v3.0: Source of IDによる弾きを撤廃（原因①）。全回路を候補として読み込み、
             #       Local/BIF は後段の実在照合（classify_circuits）で決める。生値のまま保持。
-            source_of_id = _safe_get(row, COL_CIR_SOURCE_OF_ID, "").strip()
+            source_of_id = _safe_get(row, col["source_of_id"], "").strip()
 
-            uniform_val = _safe_get(row, COL_CIR_UNIFORM, "").lower()
+            uniform_val = _safe_get(row, col["uniform"], "").lower()
             is_uniform = uniform_val in ("1", "1.0", "true", "yes")
 
-            sub_str = _safe_get(row, COL_CIR_SUB_CIRCUITS, "")
+            sub_str = _safe_get(row, col["sub_circuits"], "")
             sub_circuit_ids = _split_enumerated(sub_str) or None
 
-            graph_order_str = _safe_get(row, COL_CIR_GRAPH_ORDER, "")
+            graph_order_str = _safe_get(row, col["graph_order"], "")
             try:
                 graph_order = float(graph_order_str) if graph_order_str.strip() else None
             except ValueError:
@@ -923,15 +1001,21 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
                 source_of_id=source_of_id,
                 region=region,
                 layer=layer,
-                extra=_extra_from_row(row, header, CIRCUITS_MAPPED_COLS),
+                extra=_extra_from_row(row, header, set(col.values())),
                 source_row_no=i + 1,
-                names=_safe_get(row, COL_CIR_NAMES) or None,
+                names=_safe_get(row, col["names"]) or None,
                 graph_order=graph_order,
                 is_uniform=is_uniform,
-                transmitter=_safe_get(row, COL_CIR_TRANSMITTER) or None,
-                modulation_type=_safe_get(row, COL_CIR_MODULATION_TYPE) or None,
+                transmitter=_blank_if_placeholder(_safe_get(row, col["transmitter"])),
+                modulation_type=_blank_if_placeholder(_safe_get(row, col["modulation_type"])),
+                # v3.9: DDL v4 に列があるのに取り込まれていなかった項目
+                size=_blank_if_placeholder(_safe_get(row, col["size"])),
+                output_semantics_0=_blank_if_placeholder(_safe_get(row, col["output_semantics_0"])),
+                physiological_data=_blank_if_placeholder(_safe_get(row, col["physiological_data"])),
+                comments=_blank_if_placeholder(_safe_get(row, col["comments"])),
+                super_class=_split_enumerated(_safe_get(row, col["super_class"], "")) or None,
                 sub_circuit_ids=sub_circuit_ids,
-                contributor=_safe_get(row, COL_CIR_CONTRIBUTOR) or None,
+                contributor=_safe_get(row, col["contributor"]) or None,
             ))
     if review_endline:
         logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件 (Review End Line={review_endline})")
@@ -975,42 +1059,74 @@ def _derive_flow(comments: str) -> Optional[str]:
     return None
 
 
-def _resolve_connection_columns(header: list) -> dict:
-    """Connectionsシートのヘッダーから各列の位置を解決する。
+def _resolve_columns(header: list, matchers: list, fallback: dict,
+                     sheet: str, start_at: int = 0, log_keys: tuple = ()) -> dict:
+    """シートのヘッダーから各列の位置を解決する（全シート共通）。
 
-    付録Eの列番号は実テンプレートと食い違う（実測で relation 等が7列ずれていた）ため、
-    列名で照合する。相対順序を保つため「まだ割り当てていない最初の一致列」を採る
-    （例: Reference ID と [Reference ID] のように同名を含む列が複数あっても先頭を採用）。
+    付録Eの列番号は実テンプレートと食い違うため（実測で Connections の relation が7列、
+    Circuits の Transmitter が2列、References の DOI が2列ずれていた）、列名で照合する。
+
+    相対順序を保つため「まだ割り当てていない最初の一致列」を採る。
+    start_at は探索開始位置で、FRGシートのように前半にCircuit側の同名列が
+    並ぶシートで誤照合を避けるために使う。
     ヘッダーが取得できない場合のみフォールバックの固定インデックスを用いる。
     """
     if not header:
-        logger.warning("Connectionsシートのヘッダーを取得できません。フォールバック列位置を使用します")
-        return dict(CON_FALLBACK)
+        logger.warning(f"{sheet}シートのヘッダーを取得できません。フォールバック列位置を使用します")
+        return dict(fallback)
     norm = [(c or "").strip().lower() for c in header]
-    used = set()
-    resolved = {}
-    for key, needles in CON_COLUMN_MATCHERS:
+    used, resolved, missing = set(), {}, []
+    for key, needles in matchers:
         found = None
-        for i, name in enumerate(norm):
+        for i in range(start_at, len(norm)):
             if i in used:
                 continue
-            if any(nd in name for nd in needles):
+            if any(nd in norm[i] for nd in needles):
                 found = i
                 break
         if found is not None:
             resolved[key] = found
             used.add(found)
         else:
-            resolved[key] = CON_FALLBACK[key]
-            logger.warning(
-                f"Connectionsシートの列 '{key}' をヘッダーから特定できません。"
-                f"フォールバック index={CON_FALLBACK[key]} を使用します"
-            )
-    logger.info(f"Connections列マップ: "
-                + ", ".join(f"{k}={resolved[k]}" for k in
-                            ("sender","s_relation","s_notation","receiver","r_relation",
-                             "r_notation","reference_id","comments")))
+            resolved[key] = fallback[key]
+            missing.append(key)
+    if missing:
+        logger.warning(
+            f"{sheet}シートの列をヘッダーから特定できません: {', '.join(missing)}。"
+            "フォールバック列位置を使用します"
+        )
+    keys = log_keys or tuple(k for k, _ in matchers)[:8]
+    logger.info(f"{sheet}列マップ: "
+                + ", ".join(f"{k}={resolved[k]}" for k in keys if k in resolved))
     return resolved
+
+
+def _resolve_connection_columns(header: list) -> dict:
+    return _resolve_columns(header, CON_COLUMN_MATCHERS, CON_FALLBACK, "Connections",
+                            log_keys=("sender","s_relation","s_notation","receiver",
+                                      "r_relation","r_notation","reference_id","comments"))
+
+
+def _resolve_circuit_columns(header: list) -> dict:
+    return _resolve_columns(header, CIR_COLUMN_MATCHERS, CIR_FALLBACK, "Circuits",
+                            log_keys=("circuit_id","source_of_id","sub_circuits",
+                                      "uniform","transmitter","modulation_type"))
+
+
+def _resolve_reference_columns(header: list) -> dict:
+    return _resolve_columns(header, REF_COLUMN_MATCHERS, REF_FALLBACK, "References",
+                            log_keys=("literature_id","doi","literature_type",
+                                      "alt_url","title","authors"))
+
+
+def _resolve_frg_columns(header: list) -> dict:
+    # FRGシートは前半(0-27)がCircuit側の転記列で、同名の列が並ぶ。
+    # Node ID 以降のみを探索して誤照合を避ける。
+    return _resolve_columns(header, FRG_COLUMN_MATCHERS, FRG_FALLBACK, "FRG",
+                            start_at=FRG_BODY_START,
+                            log_keys=("node_id","subnodes","circuit_id","projected",
+                                      "region_category","interface","implementation",
+                                      "capability"))
 
 
 def _load_connections_csv(filepath: str, contributor: str,
@@ -1093,16 +1209,17 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
         header = next(reader, None) or []
+        col = _resolve_frg_columns(header)
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
-            node_id = _safe_get(row, COL_FRG_NODE_ID)
+            node_id = _safe_get(row, col["node_id"])
             if not node_id:
                 continue
 
             node_role = _detect_node_role(node_id)
-            capability, implementation = _split_capability_mechanism(
-                _safe_get(row, COL_FRG_CAPABILITY, "")
+            capability, mechanism = _split_capability_mechanism(
+                _safe_get(row, col["capability"], "")
             )
 
             nodes.append(BRANode(
@@ -1110,18 +1227,25 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
                 project_id=project_id,
                 node_role=node_role,
                 capability=capability or None,
-                requirements=_safe_get(row, COL_FRG_REQUIREMENTS) or None,
-                output_semantics=_safe_get(row, COL_FRG_OUTPUT_SEMANTICS) or None,
-                interface=_safe_get(row, COL_FRG_PROJECTED) or None,
-                implementation=implementation or None,
-                comments=_safe_get(row, COL_FRG_COMMENTS) or None,
-                circuit_id=_safe_get(row, COL_FRG_CIRCUIT_ID) or None,
-                extra=_extra_from_row(row, header, FRG_MAPPED_COLS),
+                requirements=_safe_get(row, col["requirements"]) or None,
+                output_semantics=_safe_get(row, col["output_semantics"]) or None,
+                # v3.9: Interface / Implementation / Region Category は
+                # テンプレートに実列がある。従来 interface に Projected Circuits を
+                # 代入し、implementation は Capability&Mechanism の分割で代用していた。
+                # 分割後半は Mechanism であり、Implementation とは別概念
+                # （BRA Data Review Manual 表8）。
+                interface=_safe_get(row, col["interface"]) or None,
+                implementation=_safe_get(row, col["implementation"]) or None,
+                mechanism=mechanism,
+                region_category=_blank_if_placeholder(_safe_get(row, col["region_category"])),
+                comments=_safe_get(row, col["comments"]) or None,
+                circuit_id=_safe_get(row, col["circuit_id"]) or None,
+                extra=_extra_from_row(row, header, set(col.values())),
                 source_row_no=i + 1,
             ))
 
             # SUBNODEエッジ（AD列: Subnodes）
-            subnodes_str = _safe_get(row, COL_FRG_SUBNODES, "")
+            subnodes_str = _safe_get(row, col["subnodes"], "")
             for order_idx, sub_id in enumerate(_split_enumerated(subnodes_str)):
                 edges.append(BRAEdge(
                     edge_type="SUBNODE",
@@ -1132,8 +1256,8 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
 
             # MAPS_TO_BIFエッジ（AE列: Circuit ID・U.ノードのみ）
             # オントロジー 7.3: bra:UniformNode のみが refersToCircuit を持つ（cardinality 1）。
-            # 非U.ノードでのCircuit ID指定はエラー421相当。
-            circuit_id = _safe_get(row, COL_FRG_CIRCUIT_ID, "")
+            # 非U.ノードでのCircuit ID指定はオントロジー7.3違反（付録D 421は別の意味）。
+            circuit_id = _safe_get(row, col["circuit_id"], "")
             if circuit_id and node_role == "Uniform":
                 bif_circuit_ids_set.add(circuit_id)
                 edges.append(BRAEdge(
@@ -1144,11 +1268,11 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
             elif circuit_id:
                 logger.warning(
                     f"ノード {node_id}（{node_role}）にCircuit IDが指定されていますが、"
-                    "Circuit参照はU.（Uniform）ノードのみです（エラー421相当）。無視します"
+                    "Circuit参照はU.（Uniform）ノードのみです（オントロジー7.3）。無視します"
                 )
 
             # PROJECTS_TOエッジ（AF列: Projected Circuits）
-            projected_str = _safe_get(row, COL_FRG_PROJECTED, "")
+            projected_str = _safe_get(row, col["projected"], "")
             for target_id in _split_enumerated(projected_str):
                 edges.append(BRAEdge(
                     edge_type="PROJECTS_TO",
@@ -1186,10 +1310,14 @@ def _split_capability_mechanism(raw: str) -> tuple:
     """
     if not raw or not raw.strip():
         return None, None
-    if CAPABILITY_MECHANISM_DELIMITER in raw:
-        parts = raw.split(CAPABILITY_MECHANISM_DELIMITER, 1)
-        return parts[0].strip() or None, parts[1].strip() or None
-    return raw.strip() or None, None
+    if CAPABILITY_MECHANISM_DELIMITER not in raw:
+        return raw.strip() or None, None
+    head, _, rest = raw.partition(CAPABILITY_MECHANISM_DELIMITER)
+    # 2つ目の区切り以降（粗い符号化スキームでの機構）は mechanism に含めない
+    mech, sep, coding = rest.partition(CODING_SCHEME_DELIMITER)
+    if sep and coding.strip():
+        logger.debug("Capability&Mechanism: 符号化スキーム部を分離しました")
+    return head.strip() or None, mech.strip() or None
 
 
 def _safe_get(row: list, index: int, default: str = "") -> str:
@@ -1213,7 +1341,8 @@ def load_from_sheets(source: str, project_id: str) -> ProjectBundle:
 # =============================================================================
 
 VALID_NODE_ROLES   = {"Requirement", "Capability", "Uniform", "Assembly"}
-VALID_EDGE_TYPES   = {"SUBNODE", "PROJECTS_TO", "MAPS_TO_BIF", "MAPS_TO_LOCAL", "PROJECTS"}
+VALID_EDGE_TYPES   = {"SUBNODE", "PROJECTS_TO", "MAPS_TO_BIF", "MAPS_TO_LOCAL",
+                      "PROJECTS", "HAS_SUBCIRCUIT"}
 # v3.1: BIF由来Circuitはオントロジー由来のIDを持つため値域を拡張
 VALID_SOURCE_OF_ID = {"makeshift", "collection", "reference",
                       "dhba", "mba", "uberon", "bna"}
@@ -1266,7 +1395,7 @@ def validate(bundle: ProjectBundle) -> None:
             errors.append(f"local_circuits[{i}]: circuit_kindが不正: {lc.circuit_kind}")
         if not lc.is_uniform and not lc.sub_circuit_ids:
             # オントロジー 4.1.2: Collection CircuitはSub-Circuitsで構成要素を定義する
-            logger.warning(f"Circuit {lc.circuit_id}: 非UniformだがSub-Circuits未記載（エラー128相当）")
+            logger.warning(f"Circuit {lc.circuit_id}: 非UniformだがSub-Circuits未記載（エラー120相当）")
 
     # Connection検証。Senderは必ずUniform Circuitでなければならない（オントロジー 4.1.2 / エラー205）
     uniform_map = {lc.circuit_id: lc.is_uniform for lc in bundle.local_circuits}
@@ -1277,7 +1406,7 @@ def validate(bundle: ProjectBundle) -> None:
             errors.append(f"connections[{i}]: Receiver Circuit IDが空です（エラー219相当）")
         if uniform_map.get(cn.sender_circuit_id) is False:
             errors.append(
-                f"connections[{i}]: Senderが非Uniform Circuitです（エラー205相当）: "
+                f"connections[{i}]: Senderが非Uniform Circuitです（エラー203相当）: "
                 f"{cn.sender_circuit_id}。Collection Circuitは投射の起点になれません"
             )
         elif cn.sender_circuit_id not in uniform_map:
@@ -1511,8 +1640,10 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 circuit_id, circuit_kind, source_of_id, names, graph_order,
                 is_uniform, transmitter, modulation_type, sub_circuit_ids, contributor,
                 region, layer, approval_status, approval_source, verified_at,
-                origin_project_key, extra, source_row_no
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                origin_project_key, extra, source_row_no,
+                size, output_semantics_0, physiological_data, comments
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                      %s, %s, %s, %s)
             ON CONFLICT (circuit_id) DO UPDATE SET
                 circuit_kind       = EXCLUDED.circuit_kind,
                 source_of_id       = EXCLUDED.source_of_id,
@@ -1531,6 +1662,10 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 origin_project_key = EXCLUDED.origin_project_key,
                 extra              = EXCLUDED.extra,
                 source_row_no      = EXCLUDED.source_row_no,
+                size               = EXCLUDED.size,
+                output_semantics_0 = EXCLUDED.output_semantics_0,
+                physiological_data = EXCLUDED.physiological_data,
+                comments           = EXCLUDED.comments,
                 updated_at         = NOW()
             WHERE bradb_local_circuits.origin_project_key IS NULL
                OR bradb_local_circuits.origin_project_key = EXCLUDED.origin_project_key
@@ -1543,6 +1678,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             project_key,
             json.dumps(lc.extra, ensure_ascii=False) if lc.extra else None,
             lc.source_row_no,
+            lc.size, lc.output_semantics_0, lc.physiological_data, lc.comments,
         ))
         row = cur.fetchone()
         if row is None:
@@ -1566,13 +1702,16 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
         cur.execute("""
             INSERT INTO bradb_literature (
                 literature_id, doi, url, literature_type, bibtex, contributor,
-                extra, source_row_no
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                title, authors, journal_name, extra, source_row_no
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (literature_id) DO UPDATE SET
                 doi             = EXCLUDED.doi,
                 url             = EXCLUDED.url,
                 literature_type = EXCLUDED.literature_type,
                 bibtex          = EXCLUDED.bibtex,
+                title           = EXCLUDED.title,
+                authors         = EXCLUDED.authors,
+                journal_name    = EXCLUDED.journal_name,
                 contributor     = EXCLUDED.contributor,
                 extra           = EXCLUDED.extra,
                 source_row_no   = EXCLUDED.source_row_no,
@@ -1581,6 +1720,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
         """, (
             lit.literature_id, lit.doi, lit.alt_url,
             lit.literature_type, lit.bibtex, lit.contributor,
+            lit.title, lit.authors, lit.journal_name,
             json.dumps(lit.extra, ensure_ascii=False) if lit.extra else None,
             lit.source_row_no,
         ))
@@ -1604,9 +1744,9 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             INSERT INTO bradb_bra_nodes (
                 project_key, node_id, source_row_no, node_role,
                 capability, requirements, output_semantics, interface,
-                implementation, region_category, circuit_id, comments,
+                implementation, mechanism, region_category, circuit_id, comments,
                 extra, contributor
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (project_key, node_id) DO UPDATE SET
                 source_row_no    = EXCLUDED.source_row_no,
                 node_role        = EXCLUDED.node_role,
@@ -1615,6 +1755,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 output_semantics = EXCLUDED.output_semantics,
                 interface        = EXCLUDED.interface,
                 implementation   = EXCLUDED.implementation,
+                mechanism        = EXCLUDED.mechanism,
                 region_category  = EXCLUDED.region_category,
                 circuit_id       = EXCLUDED.circuit_id,
                 comments         = EXCLUDED.comments,
@@ -1624,7 +1765,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
         """, (
             project_key, nd.node_id, nd.source_row_no, nd.node_role,
             nd.capability, nd.requirements, nd.output_semantics, nd.interface,
-            nd.implementation, nd.region_category, nd.circuit_id, nd.comments,
+            nd.implementation, nd.mechanism, nd.region_category, nd.circuit_id, nd.comments,
             json.dumps(nd.extra, ensure_ascii=False) if nd.extra else None,
             p.contributor,
         ))
@@ -1802,6 +1943,38 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
             $$) AS (b agtype)
         """)
     logger.info(f"BIFCircuit {len(bundle.bif_circuit_ids)}件 MERGE完了")
+
+    # v3.8: Circuit の包含関係（Sub-Circuits）を HAS_SUBCIRCUIT エッジにする。
+    # 従来はSQL層のJSONB配列だけで、グラフ層に包含関係が存在しなかった。
+    # 包含は木ではなくDAG（同一Circuitが複数の親に属しうる）ため、
+    # 親子の組ごとに独立したエッジを張る。
+    n_sub, missing = 0, []
+    for lc in bundle.local_circuits:
+        if not lc.sub_circuit_ids:
+            continue
+        parent = _cypher_value(lc.circuit_id)
+        for order_idx, child_id in enumerate(lc.sub_circuit_ids, start=1):
+            child = _cypher_value(child_id)
+            props = _cypher_props({"order": order_idx})
+            cur.execute(f"""
+                SELECT * FROM cypher('bradb_graph', $$
+                    MATCH (p {{circuit_id: {parent}}}), (c {{circuit_id: {child}}})
+                    CREATE (p)-[e:HAS_SUBCIRCUIT {props}]->(c)
+                    RETURN e
+                $$) AS (e agtype)
+            """)
+            if cur.fetchall():
+                n_sub += 1
+            else:
+                missing.append((lc.circuit_id, child_id))
+    if n_sub or missing:
+        logger.info(f"HAS_SUBCIRCUIT {n_sub}件 INSERT完了")
+    if missing:
+        logger.warning(
+            f"Sub-Circuitの参照先が見つからずエッジを作成できませんでした: {len(missing)}件"
+            f"（例: {missing[0][0]} -> {missing[0][1]}）。"
+            "他プロジェクトで定義されたCircuitを参照している可能性があります"
+        )
 
     # v3.1: Connectionsシート由来の投射を PROJECTS エッジとして書き込む。
     # Circuit → Circuit の関係であり、FRGの PROJECTS_TO（BRANode間）とは別種。
@@ -2203,6 +2376,25 @@ def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> boo
                     f"整合性チェック失敗（{etype}）: 期待={expected}, AGE={actual}"
                 )
                 ok = False
+
+    # --- HAS_SUBCIRCUIT: Circuit包含関係の本数を照合する ---
+    expected_sub = sum(len(lc.sub_circuit_ids or []) for lc in bundle.local_circuits)
+    if expected_sub:
+        cur.execute("""
+            SELECT cnt::text::int AS cnt
+            FROM cypher('bradb_graph', $$
+                MATCH ()-[e:HAS_SUBCIRCUIT]->()
+                RETURN count(e)
+            $$) AS (cnt agtype)
+        """)
+        actual_sub = cur.fetchone()["cnt"]
+        logger.info(f"エッジ照合 HAS_SUBCIRCUIT: 期待={expected_sub}, AGE={actual_sub}")
+        if actual_sub < expected_sub:
+            logger.error(
+                f"整合性チェック失敗（HAS_SUBCIRCUIT）: 期待={expected_sub}, AGE={actual_sub}。"
+                "Sub-Circuitの参照先Circuitが未作成の可能性があります"
+            )
+            ok = False
 
     # --- BRANode: SQL層（属性の正）との照合 ---
     if bundle.nodes:
