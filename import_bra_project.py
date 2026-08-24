@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.9
+BRA-DB インポートスクリプト v3.10
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,15 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.10 (2026-08-23): 列名解決の誤マッチを修正（不具合修正）
+        - 部分一致のみで照合していたため、本来の列より手前にある派生列に
+          当たっていた。FRGシートで3列が誤マッチしていた:
+            region_category  → "[WS] inROI (for Region Category)"（値 TRUE）
+            requirements     → "Requirements Realization by Interface Review (LLM)"
+            output_semantics → "[WS] Output Semantics with Modulation Type"
+          region_category に TRUE が入り CHECK 制約違反で取り込みが失敗していた。
+        - 完全一致を先に試し、見つからない場合のみ部分一致にフォールバックする
+          方式に変更。あわせて "[WS]" で始まる作業列を照合対象から除外した。
     v3.9 (2026-08-19): テンプレート実物との照合による列位置バグ修正（不具合修正）
         - 全シートをヘッダー名解決に統一した。従来 Connections のみで、
           Circuits・References・FRG は固定インデックスだった。
@@ -1076,14 +1085,28 @@ def _resolve_columns(header: list, matchers: list, fallback: dict,
         return dict(fallback)
     norm = [(c or "").strip().lower() for c in header]
     used, resolved, missing = set(), {}, []
-    for key, needles in matchers:
-        found = None
+
+    def _pick(needles, exact: bool):
+        """未割当の列から探す。exact=True は完全一致、False は部分一致。"""
         for i in range(start_at, len(norm)):
             if i in used:
                 continue
-            if any(nd in norm[i] for nd in needles):
-                found = i
-                break
+            name = norm[i]
+            # [WS] は数式用の作業列で、本来の項目名を含むことがある
+            # （例: "[WS] inROI (for Region Category)"）。照合対象から除く。
+            if name.startswith("[ws]"):
+                continue
+            if (name in needles) if exact else any(nd in name for nd in needles):
+                return i
+        return None
+
+    # v3.10: 完全一致を先に試す。部分一致だけだと、同じ語を含む
+    # 派生列（"Requirements Realization by Interface Review (LLM)" 等）が
+    # 本来の列より手前にあるため、そちらに当たってしまう。
+    for key, needles in matchers:
+        found = _pick(needles, exact=True)
+        if found is None:
+            found = _pick(needles, exact=False)
         if found is not None:
             resolved[key] = found
             used.add(found)
