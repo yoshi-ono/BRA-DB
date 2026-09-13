@@ -1,0 +1,14 @@
+## Requirements for BRA-DB project
+
+## Setup virtual environment
+# python3 -m venv .venv_bra_db
+# source .venv_bra_db/bin/activate
+
+## Install dependencies
+# pip install psycopg2
+
+## (Freeze and install dependencies)
+# pip freeze > requirements.txt
+# pip install -r requirements.txt
+
+psycopg2==2.9.13
