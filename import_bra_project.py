@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.10
+BRA-DB インポートスクリプト v3.11
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -8,11 +8,11 @@ BRA-DB インポートスクリプト v3.10
     1トランザクションで書き込む。
 
 BRAシート構成（5シート）:
-    {project_id}_project.csv     ← Projectシート（メタ情報・読み取り範囲）
-    {project_id}_references.csv  ← Referencesシート
-    {project_id}_circuits.csv    ← Circuitsシート
-    {project_id}_connections.csv ← Connectionsシート（現バージョンでは参照のみ）
-    {project_id}_frg.csv         ← FRGシート
+    {project_id}_Project.csv     ← Projectシート（メタ情報・読み取り範囲）
+    {project_id}_References.csv  ← Referencesシート
+    {project_id}_Circuits.csv    ← Circuitsシート
+    {project_id}_Connections.csv ← Connectionsシート（現バージョンでは参照のみ）
+    {project_id}_FRG.csv         ← FRGシート
 
 Projectシートの想定フォーマット（実テンプレート準拠・縦持ち）:
     1枚のProjectシートに複数の表（Contributor情報、ReviewEndLine表、注記など）が縦に並ぶ。
@@ -46,6 +46,9 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.11 (2026-09-13): BRAシートファイル名をシート名の大文字小文字に合わせるよう変更（仕様変更）
+        - {project_id}_Project.csv / References.csv / Circuits.csv /
+          Connections.csv / FRG.csv を読み込むように変更。
     v3.10 (2026-08-23): 列名解決の誤マッチを修正（不具合修正）
         - 部分一致のみで照合していたため、本来の列より手前にある派生列に
           当たっていた。FRGシートで3列が誤マッチしていた:
@@ -630,11 +633,11 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     5枚のCSVファイルからProjectBundleを読み込む。
 
     期待するファイル構成:
-        {dirpath}/{project_id}_project.csv      ← Projectシート（メタ情報）
-        {dirpath}/{project_id}_references.csv
-        {dirpath}/{project_id}_circuits.csv
-        {dirpath}/{project_id}_connections.csv  （v3.1で取り込み対応）
-        {dirpath}/{project_id}_frg.csv
+        {dirpath}/{project_id}_Project.csv      ← Projectシート（メタ情報）
+        {dirpath}/{project_id}_References.csv
+        {dirpath}/{project_id}_Circuits.csv
+        {dirpath}/{project_id}_Connections.csv  （v3.1で取り込み対応）
+        {dirpath}/{project_id}_FRG.csv
 
     Projectシートに記載された Review End Line（シート別の絶対行番号、ヘッダー込み）に従って
     各シートの読み取り範囲を制御する。
@@ -642,11 +645,11 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     """
     logger.info(f"CSVディレクトリを読み込みます: {dirpath}/{project_id}_*.csv")
 
-    meta_path = os.path.join(dirpath, f"{project_id}_project.csv")
-    ref_path  = os.path.join(dirpath, f"{project_id}_references.csv")
-    cir_path  = os.path.join(dirpath, f"{project_id}_circuits.csv")
-    con_path  = os.path.join(dirpath, f"{project_id}_connections.csv")
-    frg_path  = os.path.join(dirpath, f"{project_id}_frg.csv")
+    meta_path = os.path.join(dirpath, f"{project_id}_Project.csv")
+    ref_path  = os.path.join(dirpath, f"{project_id}_References.csv")
+    cir_path  = os.path.join(dirpath, f"{project_id}_Circuits.csv")
+    con_path  = os.path.join(dirpath, f"{project_id}_Connections.csv")
+    frg_path  = os.path.join(dirpath, f"{project_id}_FRG.csv")
 
     meta = _load_project_meta_csv(meta_path) if os.path.exists(meta_path) else ProjectMeta()
     if not os.path.exists(meta_path):
@@ -2522,7 +2525,7 @@ def main():
 
 【v3.1】--wb_*（WholeBIF-RDB接続）は廃止しました。認可照合はBRA-DB自身に対して行います。
 BIFの正本は project_kind=bif のプロジェクトとしてBRA-DBに取り込んでください。
-各シートの読み取り範囲は {project_id}_project.csv の Review End Line で制御します。
+各シートの読み取り範囲は {project_id}_Project.csv の Review End Line で制御します。
         """
     )
     # BRA-DB接続（必須）

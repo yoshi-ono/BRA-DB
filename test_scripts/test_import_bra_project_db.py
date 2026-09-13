@@ -32,11 +32,11 @@ ROI_CIRCUIT_ID = "ROI_of_YT25ITcAssociativeMemory"
 CONTRIBUTOR = "Yoshimasa Tawatsuji"
 TLF = "Associative memory test import"
 FIXTURE_SUFFIXES = (
-    "project.csv",
-    "references.csv",
-    "circuits.csv",
-    "connections.csv",
-    "frg.csv",
+    "Project.csv",
+    "References.csv",
+    "Circuits.csv",
+    "Connections.csv",
+    "FRG.csv",
 )
 
 
@@ -172,7 +172,7 @@ def create_shrink_fixture(destination):
         source = FIXTURE_DIR / f"{PROJECT_ID}_{suffix}"
         shutil.copy2(source, destination / source.name)
 
-    project_file = destination / f"{PROJECT_ID}_project.csv"
+    project_file = destination / f"{PROJECT_ID}_Project.csv"
     with project_file.open(encoding="utf-8", newline="") as stream:
         rows = list(csv.reader(stream))
 
@@ -566,10 +566,18 @@ def _audit_age(args, frg_rows, connection_rows, db_connections, failures, stats)
 
 
 def audit_csv_to_sql(args, fixture_dir):
-    project_rows = _read_csv(fixture_dir / f"{PROJECT_ID}_project.csv")
+    project_rows = _read_csv(fixture_dir / f"{PROJECT_ID}_Project.csv")
     review_lines = _review_end_lines(project_rows)
+    file_suffixes = {
+        "references": "References",
+        "circuits": "Circuits",
+        "connections": "Connections",
+        "frg": "FRG",
+    }
     sheets = {
-        name: _read_csv(fixture_dir / f"{PROJECT_ID}_{name}.csv")[:review_lines[name]]
+        name: _read_csv(
+            fixture_dir / f"{PROJECT_ID}_{file_suffixes[name]}.csv"
+        )[:review_lines[name]]
         for name in review_lines
     }
     project, references, circuits, connections, nodes = _fetch_audit_rows(args)
