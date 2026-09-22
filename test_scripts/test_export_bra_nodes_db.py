@@ -30,6 +30,13 @@ FIXTURE_DIR = ROOT / "import"
 PROJECT_ID = "YT25ITcAssociativeMemory"
 SUBTREE_ROOT = "R.Associative-memory"
 FIXTURE_SHEETS = ("project", "references", "circuits", "connections", "frg")
+BRA_SHEET_FILENAMES = {
+    "project": "Project",
+    "references": "References",
+    "circuits": "Circuits",
+    "connections": "Connections",
+    "frg": "FRG",
+}
 
 
 class IntegrationFailure(RuntimeError):
@@ -134,13 +141,15 @@ def compare_values(expected, actual, path=""):
 
 
 def compare_bra_sheets(expected_dir, actual_dir):
-    project_rows = read_csv(expected_dir / f"{PROJECT_ID}_project.csv")
+    project_suffix = BRA_SHEET_FILENAMES["project"]
+    project_rows = read_csv(expected_dir / f"{PROJECT_ID}_{project_suffix}.csv")
     limits = review_end_lines(project_rows)
     differences = []
     stats = {"sheets": 0, "cells": 0, "difference_count": 0}
     for sheet in FIXTURE_SHEETS:
-        expected_path = expected_dir / f"{PROJECT_ID}_{sheet}.csv"
-        actual_path = actual_dir / f"{PROJECT_ID}_{sheet}.csv"
+        suffix = BRA_SHEET_FILENAMES[sheet]
+        expected_path = expected_dir / f"{PROJECT_ID}_{suffix}.csv"
+        actual_path = actual_dir / f"{PROJECT_ID}_{suffix}.csv"
         if not actual_path.is_file():
             differences.append({
                 "sheet": sheet, "row": 0, "column": 0,

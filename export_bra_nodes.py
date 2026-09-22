@@ -1,6 +1,6 @@
 """
 export_bra_nodes.py
-BRA-DB 全BRA Node 出力・完備性検証プログラム v0.8
+BRA-DB 全BRA Node 出力・完備性検証プログラム v0.9
 
 目的:
     import_bra_project.py の逆向き処理。BRA-DB（PostgreSQL + Apache AGE）から
@@ -42,6 +42,9 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.8
     - import_bra_project.py v3.1 / bradb_ddl_v4.sql + bradb_migration_v4_to_v41.sql を前提とする。
 
 変更履歴:
+    v0.9 (2026-09-22): BRAシート出力のファイル名をシート名の大文字小文字に合わせるよう変更（仕様変更）
+        - {project_id}_Project.csv / References.csv / Circuits.csv /
+          Connections.csv / FRG.csv の命名で出力する。
     v0.8 (2026-08-18): Circuit包含関係の出力に対応（機能追加）
         - HAS_SUBCIRCUIT エッジ（Circuit → Sub-Circuit）を出力に含める。
           import v3.8 で追加されたもので、従来はSQL層のJSONB配列としてのみ
@@ -517,12 +520,19 @@ def write_bra_sheets(outdir, project_id, sheets: dict) -> None:
         logger.warning("原本行がありません。--format bra_sheets での復元はできません "
                        "（import v3.2 より前に取り込まれた可能性）")
         return
+    output_names = {
+        "project": "Project",
+        "references": "References",
+        "circuits": "Circuits",
+        "connections": "Connections",
+        "frg": "FRG",
+    }
     for sheet in ("project", "references", "circuits", "connections", "frg"):
         entry = sheets.get(sheet)
         if not entry:
             logger.warning("シート '%s' の原本行がありません（スキップ）", sheet)
             continue
-        path = os.path.join(outdir, f"{_safe_name(project_id)}_{sheet}.csv")
+        path = os.path.join(outdir, f"{_safe_name(project_id)}_{output_names[sheet]}.csv")
         with open(path, "w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
             header = entry.get("header") or entry["columns"]

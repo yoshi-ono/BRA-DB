@@ -66,19 +66,21 @@ class TestExportIntegrationHelpers(unittest.TestCase):
                 ["Connections", "2"],
                 ["FRG", "2"],
             ]
-            self.write_rows(expected / f"{target.PROJECT_ID}_project.csv", project_rows)
-            self.write_rows(actual / f"{target.PROJECT_ID}_project.csv", project_rows)
+            project_name = target.BRA_SHEET_FILENAMES["project"]
+            self.write_rows(expected / f"{target.PROJECT_ID}_{project_name}.csv", project_rows)
+            self.write_rows(actual / f"{target.PROJECT_ID}_{project_name}.csv", project_rows)
             for sheet in ("references", "circuits", "connections", "frg"):
+                suffix = target.BRA_SHEET_FILENAMES[sheet]
                 self.write_rows(
-                    expected / f"{target.PROJECT_ID}_{sheet}.csv",
+                    expected / f"{target.PROJECT_ID}_{suffix}.csv",
                     [["ID", "Value"], ["1", "expected"]],
                 )
                 self.write_rows(
-                    actual / f"{target.PROJECT_ID}_{sheet}.csv",
+                    actual / f"{target.PROJECT_ID}_{suffix}.csv",
                     [["ID", "Value"], ["1", "expected"]],
                 )
             self.write_rows(
-                actual / f"{target.PROJECT_ID}_circuits.csv",
+                actual / f"{target.PROJECT_ID}_{target.BRA_SHEET_FILENAMES['circuits']}.csv",
                 [["ID", "Value"], ["1", "actual"]],
             )
 
@@ -102,15 +104,17 @@ class TestExportIntegrationHelpers(unittest.TestCase):
                 ["Connections", "2"],
                 ["FRG", "2"],
             ]
-            self.write_rows(expected / f"{target.PROJECT_ID}_project.csv", project_rows)
-            self.write_rows(actual / f"{target.PROJECT_ID}_project.csv", project_rows)
+            project_name = target.BRA_SHEET_FILENAMES["project"]
+            self.write_rows(expected / f"{target.PROJECT_ID}_{project_name}.csv", project_rows)
+            self.write_rows(actual / f"{target.PROJECT_ID}_{project_name}.csv", project_rows)
             for sheet in ("references", "circuits", "connections", "frg"):
+                suffix = target.BRA_SHEET_FILENAMES[sheet]
                 self.write_rows(
-                    expected / f"{target.PROJECT_ID}_{sheet}.csv",
+                    expected / f"{target.PROJECT_ID}_{suffix}.csv",
                     [["ID"], ["1"], ["outside review"]],
                 )
                 self.write_rows(
-                    actual / f"{target.PROJECT_ID}_{sheet}.csv",
+                    actual / f"{target.PROJECT_ID}_{suffix}.csv",
                     [["ID"], ["1"]],
                 )
 
