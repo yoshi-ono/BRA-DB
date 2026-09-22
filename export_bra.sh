@@ -50,6 +50,28 @@ if [ "$MODE" = "1" ]; then
     esac
   done
 else
+  FORMAT=""
+  while true; do
+    read -r -p "出力形式を選択してください [1:CSV / 2:JSON / 3:BRAシート]: " FORMAT
+    case "$FORMAT" in
+      1)
+        FORMAT="csv"
+        break
+        ;;
+      2)
+        FORMAT="json"
+        break
+        ;;
+      3)
+        FORMAT="bra_sheets"
+        break
+        ;;
+      *)
+        echo "1、2、または3を入力してください。"
+        ;;
+    esac
+  done
+
   read -r -p "project_id を指定してください（空欄で全プロジェクト）: " PROJECT_ID
   if [ -n "$PROJECT_ID" ]; then
     CMD_ARGS=(--project_id "$PROJECT_ID")
@@ -60,6 +82,7 @@ else
   else
     CMD_ARGS=(--all)
   fi
+  CMD_ARGS+=(--format "$FORMAT")
 fi
 
 python3 export_bra_nodes.py \
