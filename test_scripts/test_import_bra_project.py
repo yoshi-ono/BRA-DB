@@ -414,6 +414,20 @@ class TestReplaceSafety(ImportProjectTestCase):
 class TestFullCsvAuditHelpers(unittest.TestCase):
     """DB統合テストの全CSVセル監査で使う正規化と差分検出を検証する。"""
 
+    def test_region_category_matches_v46_constraint_spelling(self):
+        cases = {
+            "ROI": "ROI",
+            "inroi": "inROI",
+            "input": "Input",
+            "output": "Output",
+            "input/output": "Input/Output",
+            "outROI": "outROI",
+            "(No description)": None,
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, target._normalize_region_category(raw))
+
     def test_source_kind_normalizes_reference_and_known_ontology(self):
         self.assertEqual("reference", db_test._source_kind("[Amit, 1994]"))
         self.assertEqual("dhba", db_test._source_kind("DHBA"))

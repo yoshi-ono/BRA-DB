@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.11
+BRA-DB インポートスクリプト v3.12
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,7 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.12 (2026-09-22): FRGのRegion Category表記をDB制約に合わせて正規化（不具合修正）
     v3.11 (2026-09-13): BRAシートファイル名をシート名の大文字小文字に合わせるよう変更（仕様変更）
         - {project_id}_Project.csv / References.csv / Circuits.csv /
           Connections.csv / FRG.csv を読み込むように変更。
@@ -475,7 +476,7 @@ class BRANode:
     output_semantics: Optional[str] = None  # BK(63)列
     interface: Optional[str] = None         # AF(32) Projected Circuits（生テキスト保持）
     implementation: Optional[str] = None    # BA列のMechanism部分
-    region_category: Optional[str] = None   # inROI / outROI / input / output / input/output
+    region_category: Optional[str] = None   # ROI / inROI / outROI / Input / Output / Input/Output
     comments: Optional[str] = None          # BM(65)列
     circuit_id: Optional[str] = None        # AE(31) U.ノードが参照するCircuit
     extra: Optional[dict] = None            # 解釈しない列（列名→値）
@@ -1054,6 +1055,24 @@ def _blank_if_placeholder(raw: str) -> Optional[str]:
     return s
 
 
+_REGION_CATEGORY_CANONICAL = {
+    "roi": "ROI",
+    "inroi": "inROI",
+    "outroi": "outROI",
+    "input": "Input",
+    "output": "Output",
+    "input/output": "Input/Output",
+}
+
+
+def _normalize_region_category(raw: str) -> Optional[str]:
+    """Region Category をDDL v4.6のCHECK制約に合う表記へ正規化する。"""
+    s = _blank_if_placeholder(raw)
+    if s is None:
+        return None
+    return _REGION_CATEGORY_CANONICAL.get(s.lower(), s)
+
+
 def _derive_flow(comments: str) -> Optional[str]:
     """Comments列の自由記述から投射の向きを導出する。
 
@@ -1263,7 +1282,7 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
                 interface=_safe_get(row, col["interface"]) or None,
                 implementation=_safe_get(row, col["implementation"]) or None,
                 mechanism=mechanism,
-                region_category=_blank_if_placeholder(_safe_get(row, col["region_category"])),
+                region_category=_normalize_region_category(_safe_get(row, col["region_category"])),
                 comments=_safe_get(row, col["comments"]) or None,
                 circuit_id=_safe_get(row, col["circuit_id"]) or None,
                 extra=_extra_from_row(row, header, set(col.values())),
