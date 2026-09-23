@@ -1,0 +1,5 @@
+pg_dump --schema-only -d bra_db_v4_6 -U bra -f bra_db_v4_6_SchemaOnly_20260923dump.sql
+
+# Mermaid形式でER図を作成してください。
+# 詳細版にしてください。（テーブルの全カラムを掲載）
+# _ag_label_vertex, _ag_label_edge は、ベーステーブルなので記載不要です。
