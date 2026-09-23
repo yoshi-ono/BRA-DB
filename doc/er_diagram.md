@@ -220,42 +220,74 @@ erDiagram
         graphid id PK
         agtype properties
     }
+    BIFCircuit {
+        graphid id PK
+        agtype properties
+    }
     HAS_SUBCIRCUIT {
         graphid id PK
-        graphid start_id FK
-        graphid end_id FK
+        graphid start_id FK "Circuit ID"
+        graphid end_id FK "Sub-Circuits"
         agtype properties
     }
     MAPS_TO_LOCAL {
         graphid id PK
-        graphid start_id FK
-        graphid end_id FK
+        graphid start_id FK "(Uniform)U.Node ID"
+        graphid end_id FK "(Uniform) Circuit ID"
+        agtype properties
+    }
+    MAPS_TO_BIF {
+        graphid id PK
+        graphid start_id FK "(Uniform)U.Node ID"
+        graphid end_id FK "(Uniform) Circuit ID"
         agtype properties
     }
     PROJECTS {
         graphid id PK
-        graphid start_id FK
-        graphid end_id FK
+        graphid start_id FK "Sender Circuit ID (sCID)"
+        graphid end_id FK "Receiver Circuit ID (rCID)"
         agtype properties
     }
     PROJECTS_TO {
         graphid id PK
-        graphid start_id FK
-        graphid end_id FK
+        graphid start_id FK "Node ID"
+        graphid end_id FK "Projected Circuits"
         agtype properties
     }
     SUBNODE {
         graphid id PK
-        graphid start_id FK
-        graphid end_id FK
+        graphid start_id FK "Node ID"
+        graphid end_id FK "Subnodes"
         agtype properties
     }
 
-    BRANode ||..o{ SUBNODE : "start/end graphid"
-    BRANode ||..o{ PROJECTS : "start/end graphid"
-    LocalCircuit ||..o{ HAS_SUBCIRCUIT : "start/end graphid"
-    LocalCircuit ||..o{ MAPS_TO_LOCAL : "start/end graphid"
-    LocalCircuit ||..o{ PROJECTS_TO : "start/end graphid"
+    %% SUBNODE
+    BRANode ||..|| SUBNODE : "start graphid"
+    SUBNODE ||..|{ BRANode : "end graphid"
+
+    %% PROJECTS
+    LocalCircuit o|..|| PROJECTS : "start graphid"
+    BIFCircuit o|..|| PROJECTS : "start graphid"
+    PROJECTS ||..o| LocalCircuit : "end graphid"
+    PROJECTS ||..o| BIFCircuit : "end graphid"
+
+    %% HAS_SUBCIRCUIT
+    LocalCircuit ||..|| HAS_SUBCIRCUIT : "start graphid"
+    HAS_SUBCIRCUIT ||..o{ LocalCircuit : "end graphid"
+    HAS_SUBCIRCUIT ||..o{ BIFCircuit : "end graphid"
+
+    %% MAPS_TO_LOCAL
+    BRANode ||..|| MAPS_TO_LOCAL : "start graphid"
+    MAPS_TO_LOCAL ||..|{ LocalCircuit : "end graphid"
+
+    %% MAPS_TO_BIF
+    BRANode ||..|| MAPS_TO_BIF : "start graphid"
+    MAPS_TO_BIF ||..|{ BIFCircuit : "end graphid"
+
+    %% PROJECTS_TO
+    BRANode ||..|| PROJECTS_TO : "start graphid"
+    PROJECTS_TO ||..o{ LocalCircuit : "end graphid"
+    PROJECTS_TO ||..o{ BIFCircuit : "end graphid"
 ```
 
 ## 読み方
