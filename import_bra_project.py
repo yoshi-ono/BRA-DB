@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.12
+BRA-DB インポートスクリプト v3.13
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,13 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.13 (2026-09-26): BIFモードの不具合修正（小野寺さん報告）
+        - エラー203（SenderがUniform Circuitでない）の検査を撤去。203は廃止済みで、
+          Collection Circuit を起点とする投射が実データで使われている。
+          Circuitsシート未定義の検出は 202（Sender）/ 224（Receiver）として警告で残す。
+        - project_kind=bif では FRGシートを読み込まない。
+        - 列マップのログが2回出ていた（シート復元用の対応表作成で再解決していた）ため、
+          同一ヘッダーの再解決をキャッシュした。
     v3.12 (2026-09-22): FRGのRegion Category表記をDB制約に合わせて正規化（不具合修正）
     v3.11 (2026-09-13): BRAシートファイル名をシート名の大文字小文字に合わせるよう変更（仕様変更）
         - {project_id}_Project.csv / References.csv / Circuits.csv /
@@ -684,8 +691,21 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
                                            meta.connections_review_endline) if os.path.exists(con_path) else []
     if not os.path.exists(con_path):
         logger.warning(f"Connectionsシートが見つかりません: {con_path}")
-    nodes, edges, bif_circuit_ids = _load_frg_csv(frg_path, project_id,
-                                                  meta.frg_review_endline)
+    # v3.13: BIFのみのプロジェクトは FRG を持たないため、FRGシートを読まない。
+    # テンプレート版の古いFRGシートが同梱されていると列解決が誤マッチしうるため、
+    # 読み込み自体を行わない。
+    if project_kind == "bif":
+        nodes, edges, bif_circuit_ids = [], [], []
+        if os.path.exists(frg_path) and (meta.frg_review_endline or 1) > 1:
+            logger.warning(
+                f"project_kind=bif のため FRGシートは読み込みません"
+                f"（Review End Line[FRG]={meta.frg_review_endline} の記載は無視されます）"
+            )
+        else:
+            logger.info("project_kind=bif のため FRGシートの読み込みを省略します")
+    else:
+        nodes, edges, bif_circuit_ids = _load_frg_csv(frg_path, project_id,
+                                                      meta.frg_review_endline)
 
     # v3.4: シート復元のため、列順とDB列対応を保持する。
     # 各行の値そのものは本体テーブル（明示列 + extra JSONB）に入る。
@@ -697,6 +717,8 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
         ("connections", con_path, _resolve_connection_columns),
         ("frg",         frg_path, _resolve_frg_columns),
     ):
+        if sheet == "frg" and project_kind == "bif":
+            continue
         if os.path.exists(path):
             hdr = _read_header(path)
             resolved = resolver(hdr)
@@ -1090,8 +1112,22 @@ def _derive_flow(comments: str) -> Optional[str]:
     return None
 
 
+_RESOLVE_CACHE: dict = {}
+
+
 def _resolve_columns(header: list, matchers: list, fallback: dict,
                      sheet: str, start_at: int = 0, log_keys: tuple = ()) -> dict:
+    """（v3.13）同一シート・同一ヘッダーの再解決はキャッシュを返し、ログを重複させない。"""
+    key = (sheet, tuple(header or ()))
+    if key in _RESOLVE_CACHE:
+        return dict(_RESOLVE_CACHE[key])
+    resolved = _resolve_columns_uncached(header, matchers, fallback, sheet, start_at, log_keys)
+    _RESOLVE_CACHE[key] = dict(resolved)
+    return resolved
+
+
+def _resolve_columns_uncached(header: list, matchers: list, fallback: dict,
+                              sheet: str, start_at: int = 0, log_keys: tuple = ()) -> dict:
     """シートのヘッダーから各列の位置を解決する（全シート共通）。
 
     付録Eの列番号は実テンプレートと食い違うため（実測で Connections の relation が7列、
@@ -1442,22 +1478,27 @@ def validate(bundle: ProjectBundle) -> None:
             # オントロジー 4.1.2: Collection CircuitはSub-Circuitsで構成要素を定義する
             logger.warning(f"Circuit {lc.circuit_id}: 非UniformだがSub-Circuits未記載（エラー120相当）")
 
-    # Connection検証。Senderは必ずUniform Circuitでなければならない（オントロジー 4.1.2 / エラー205）
-    uniform_map = {lc.circuit_id: lc.is_uniform for lc in bundle.local_circuits}
+    # Connection検証。
+    # v3.13: 「SenderはUniform Circuitでなければならない（エラー203）」の検査を撤去した。
+    # エラーコード203は廃止されており、Collection Circuit を投射の起点とする記述が
+    # 実データで正当に使われている（例: LEC_s, LEC.L2fan）。
+    # Circuitsシートに未定義のIDの検出（エラー202 / 224）は残す。
+    defined_ids = {lc.circuit_id for lc in bundle.local_circuits}
     for i, cn in enumerate(bundle.connections):
         if not cn.sender_circuit_id:
             errors.append(f"connections[{i}]: Sender Circuit IDが空です（エラー201相当）")
         if not cn.receiver_circuit_id:
             errors.append(f"connections[{i}]: Receiver Circuit IDが空です（エラー219相当）")
-        if uniform_map.get(cn.sender_circuit_id) is False:
-            errors.append(
-                f"connections[{i}]: Senderが非Uniform Circuitです（エラー203相当）: "
-                f"{cn.sender_circuit_id}。Collection Circuitは投射の起点になれません"
-            )
-        elif cn.sender_circuit_id not in uniform_map:
+        # 他プロジェクトで定義されたCircuitを参照する場合があるため、警告に留める
+        if cn.sender_circuit_id and cn.sender_circuit_id not in defined_ids:
             logger.warning(
                 f"connections[{i}]: Sender {cn.sender_circuit_id} が"
-                "Circuitsシートに未定義のためUniform判定を省略します"
+                "Circuitsシートに未定義です（エラー202相当）"
+            )
+        if cn.receiver_circuit_id and cn.receiver_circuit_id not in defined_ids:
+            logger.warning(
+                f"connections[{i}]: Receiver {cn.receiver_circuit_id} が"
+                "Circuitsシートに未定義です（エラー224相当）"
             )
         for label, rel in (("Sender", cn.sender_relation), ("Receiver", cn.receiver_relation)):
             if rel is None:
