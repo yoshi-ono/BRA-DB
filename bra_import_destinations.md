@@ -1,33 +1,41 @@
 # BRAシートのインポート先一覧
 
-対象: `import_bra_project.py` v3.1 / BRA-DB DDL v4.1
-更新日: 2026-08-10
+対象: `import_bra_project.py` v3.13 / BRA-DB DDL v4.6
+更新日: 2026-10-03
 
 ## 1. 全体像
 
 | BRAシート | PostgreSQL（SQL層） | Apache AGE（グラフ層）: Vertex | Apache AGE（グラフ層）: Edge |
 |---|---|---|---|
-| Project | 直接投入なし | なし | なし |
+| Project | `bradb_projects`（メタ情報、列対応、Projectシート原本） | なし | なし |
 | References | `bradb_literature`, `bradb_project_literature` | なし | なし |
-| Circuits | `bradb_local_circuits`（local / bif 共通のCircuitマスタ） | `LocalCircuit` または `BIFCircuit` | なし |
-| Connections | なし | なし | `PROJECTS`（Circuit間投射） |
-| FRG | `bradb_bra_node_history` | `BRANode`、参照先の `BIFCircuit` / `LocalCircuit` | `SUBNODE`, `PROJECTS_TO`, `MAPS_TO_BIF`, `MAPS_TO_LOCAL` |
+| Circuits | `bradb_local_circuits`（local / bif 共通Circuitマスタ） | `LocalCircuit` または `BIFCircuit` | `HAS_SUBCIRCUIT` |
+| Connections | `bradb_connections` | Circuit頂点（`BIFCircuit` / `LocalCircuit`） | `PROJECTS`（Circuit間投射） |
+| FRG | `bradb_bra_nodes`, `bradb_bra_node_history` | `BRANode`、参照先の `BIFCircuit` / `LocalCircuit` | `SUBNODE`, `PROJECTS_TO`, `MAPS_TO_BIF`, `MAPS_TO_LOCAL` |
 
 シート外のCLI引数などから、次のSQLテーブルにも書き込む。
 
-- `bradb_projects`: プロジェクト本体
 - `bradb_import_log`: インポート実行ログ
 
-すべての書き込みは1トランザクションで行われる。
+SQLとAGEへの書き込み、履歴・ログ登録および整合性チェックは1トランザクションで行われる。
+Projectシートが存在しない場合は警告を出して読み取り範囲を全行にし、各シートの列は
+ヘッダー名から特定する（ヘッダーがない場合のみ固定列位置へフォールバック）。
+データシートの解釈対象外列は本体テーブルの `extra` JSONB に保持する。ただし、列解決済みでも
+書き込み先がない列は `extra` に入らず、保存されない場合がある（各節参照）。
 
 ## 2. Projectシート
 
-ProjectシートはDBへ直接投入せず、各データシートの読み取り範囲を決めるために使用する。
+Projectシート第1表からプロジェクトメタ情報を読み、第2表の `Review End Line` で各データシートの
+読み取り範囲を制御する。シート全体は `bradb_projects.sheet_meta` にCSV行列として保存し、
+データシートの列名・列対応は `sheet_headers` に保存する。
 
 | シート列名 | 使用目的 | 備考 |
 |---|---|---|
 | `Sheet Name` | 対象シートの識別 | `References`, `Circuits`, `Connections`, `FRG` を認識する。 |
 | `Review End Line` | 読み取り終了行 | 1-indexed、ヘッダー行を含む。値 `1` はデータ行なしを表す。 |
+
+第1表では `Contributor`, `List of contributors`, `Description`, `BRA version`, `Public Comment` を解析する。
+`Contributor` はCLIの `--contributor` より優先される。未知の列も `sheet_meta` に原本保持される。
 
 `bradb_projects` の値は主にCLI引数と実行時情報から作られる。
 
@@ -39,11 +47,15 @@ ProjectシートはDBへ直接投入せず、各データシートの読み取�
 | `roi_label` | `--roi_label` | 省略可。 |
 | `tlf_description` | `--tlf` | `bra` では必須、`bif` では省略可。 |
 | `tlf_label` | `--tlf_label` | 省略可。 |
-| `contributor` | `--contributor` |  |
-| `contributors` | なし | 現行CSV入力では `NULL`。 |
-| `description` | なし | 現行CSV入力では `NULL`。 |
+| `contributor` | Project第1表 `Contributor`、なければ `--contributor` |  |
+| `contributors` | Project第1表 `List of contributors` | 空なら `NULL`。 |
+| `description` | Project第1表 `Description` | 空なら `NULL`。 |
 | `root_node_id` | FRGの先頭ノード | FRGが空なら `NULL`。 |
 | `source_file` | `--dir` | CSVディレクトリ。 |
+| `sheet_headers` | 各データシートの列名と解決した列対応 | FRGはBIFプロジェクトでは対象外。 |
+| `sheet_meta` | Projectシート全行 | CSV行列形式で原本保持。 |
+| `bra_version` | Project第1表 `BRA version` | 空なら `NULL`。 |
+| `public_comment` | Project第1表 `Public Comment` | 空なら `NULL`。 |
 | `cobrac_generated` | `--cobrac_generated` | 未指定時は `false`。 |
 | `cultivate_source` | `--cultivate_source` | `HARVEST`, `GRAFT` または `NULL`。 |
 | `import_status` | 固定値 | `imported`。 |
@@ -55,16 +67,23 @@ ProjectシートはDBへ直接投入せず、各データシートの読み取�
 
 | DBテーブル名 | DBカラム名 | シート列名・入力元 | 備考 |
 |---|---|---|---|
-| `bradb_literature` | `literature_id` | `Reference ID` | `ON CONFLICT DO NOTHING`。 |
+| `bradb_literature` | `literature_id` | `Reference ID` | 競合時は既存文献を更新。 |
 | `bradb_literature` | `doi` | `DOI` |  |
 | `bradb_literature` | `url` | `Alternative URL` |  |
 | `bradb_literature` | `literature_type` | `Literature Type` |  |
 | `bradb_literature` | `bibtex` | `BibTeX` |  |
+| `bradb_literature` | `title` | `Title` |  |
+| `bradb_literature` | `authors` | `Authors` |  |
+| `bradb_literature` | `journal_name` | `Journal names` |  |
 | `bradb_literature` | `contributor` | `--contributor` |  |
+| `bradb_literature` | `extra` | 解釈対象外列 | JSONB。 |
+| `bradb_literature` | `source_row_no` | Referencesシート行番号 | 1始まり。 |
 | `bradb_project_literature` | `project_key` | 登録したプロジェクトの内部キー |  |
 | `bradb_project_literature` | `literature_key` | `Reference ID` から解決 |  |
 | `bradb_project_literature` | `contributor` | `--contributor` |  |
 
+文献マスタは `literature_id` の競合時にシート値で更新する。`Doc. Link`, `BibTex link`, `Type`,
+`Project ID` は列として認識されるが、現行コードに保存先がなく `extra` にも入らない。
 グラフ層への書き込みはない。
 
 ## 4. Circuitsシート
@@ -77,11 +96,11 @@ Circuitsシートは `Source of ID` で投入対象を絞らず、Circuit IDが�
 
 ### SQL層: `bradb_local_circuits`
 
-テーブル名は従来のままだが、DDL v4.1では local / bif の両方を収容するCircuitマスタである。
+テーブル名は従来のままだが、DDL v4.6では local / bif の両方を収容するCircuitマスタである。
 
 | DBカラム名 | シート列名・入力元 | 備考 |
 |---|---|---|
-| `circuit_id` | `Circuit ID` | 一意キー。`ON CONFLICT DO NOTHING`。 |
+| `circuit_id` | `Circuit ID` | 一意キー。競合時は定義元が同じか不明の場合に更新。 |
 | `circuit_kind` | 分類結果 | `local` または `bif`。 |
 | `source_of_id` | `Source of ID` | 小文字の列挙値へ正規化。`[...]` は `reference`、不明・空は `makeshift`。 |
 | `names` | `Names` |  |
@@ -89,13 +108,23 @@ Circuitsシートは `Source of ID` で投入対象を絞らず、Circuit IDが�
 | `is_uniform` | `Uniform` | `1`, `1.0`, `true`, `yes` を真として扱う。 |
 | `transmitter` | `Transmitter` |  |
 | `modulation_type` | `Functional form Type` |  |
-| `sub_circuit_ids` | `Sub-Circuits` | カンマ区切りをJSON配列化。 |
+| `sub_circuit_ids` | `Sub-Circuits` | セミコロン区切りをJSON配列化。 |
 | `contributor` | `Contributor` | 空なら `--contributor`。 |
-| `region` | `Circuit ID` から導出 | `--id_format layer_first` の場合に導出。 |
-| `layer` | `Circuit ID` から導出 | `--id_format layer_first` の場合に導出。 |
+| `region` | `Circuit ID` から導出 | 既定ではCircuit ID全体。`layer_first`時は層を除いた領野。 |
+| `layer` | `Circuit ID` から導出 | `--id_format layer_first` のとき `<層>.<領野>` の層部分。それ以外は `NULL`。 |
 | `approval_status` | 分類結果 | BIF正本は `approved`、未照合Localは `unverified`。 |
 | `approval_source` | 分類結果 | BIF正本では自身の `project_id`。Localは `NULL`。 |
 | `verified_at` | インポート時刻 | BIF正本で設定。Localは `NULL`。 |
+| `origin_project_key` | 登録したプロジェクトの内部キー | 定義元。 |
+| `extra` | 解釈対象外列 | JSONB。 |
+| `source_row_no` | Circuitsシート行番号 | 1始まり。 |
+| `size` | `Size` |  |
+| `output_semantics_0` | `Output Semantics (0)` |  |
+| `physiological_data` | `Physiological Data` |  |
+| `comments` | `Comments` |  |
+
+`Super Class` は列を解決してデータクラスへ読み込むが、SQL/AGEの書き込み対象に含まれず、
+`extra` からも除外されるため現行実装では保存されない。シート上の `Project ID` も同様に保存されない。
 
 ### グラフ層: `LocalCircuit` / `BIFCircuit`
 
@@ -114,13 +143,53 @@ Circuitsシートは `Source of ID` で投入対象を絞らず、Circuit IDが�
 | `approval_status` | 分類結果 |
 | `approval_source` | 分類結果 |
 
-`graph_order`, `modulation_type`, `sub_circuit_ids`, `contributor`, `verified_at` はSQL層には保存されるが、現行実装ではグラフプロパティに保存されない。
+`graph_order`, `modulation_type`, `sub_circuit_ids`, `contributor`, `verified_at`, `size`,
+`output_semantics_0`, `physiological_data`, `comments`, `extra`, `source_row_no` はSQL層に保存されるが、
+現行実装ではグラフプロパティに保存されない。
 
-通常のBRAプロジェクトで承認済みBIFに一致したCircuitは、Circuitsシートの属性を `bradb_local_circuits` へ再投入しない。既存のBIF正本を参照する `BIFCircuit` として扱う。
+`Sub-Circuits` の各Circuit IDは、親Circuitから子Circuitへの `HAS_SUBCIRCUIT` エッジにもなる。
+エッジの `order` はシート上の列挙順（1始まり）。参照先頂点が見つからない場合、エッジは作成されず警告される。
+
+BRAプロジェクトでは `circuit_id` をBRA-DB内の承認済みBIF（`circuit_kind='bif'` かつ
+`approval_status='approved'`）と照合する。一致Circuitは既存のBIF正本を参照し、
+Circuitsシートの属性を再投入しない。不一致CircuitはLocalCircuitとして登録する。
+`project_kind=bif` ではCircuitをBIF正本として登録する。`Source of ID` は分類条件ではなく、
+SQL属性用のメタデータである。
 
 ## 5. Connectionsシート
 
-ConnectionsシートはSQL層には保存せず、AGE層へ Circuit間の `PROJECTS` エッジとして保存する。列位置は原則としてヘッダー名から解決し、解決できない列だけ既定位置を使う。
+Connectionsシートは属性をSQL層の `bradb_connections` に保存し、AGE層にはCircuit間の
+`PROJECTS` エッジを作成する。Sender/Receiver両方がある行だけを取り込む。
+列位置は原則としてヘッダー名から解決し、解決できない列だけ既定位置を使う。
+
+### SQL層: `bradb_connections`
+
+| DBカラム名 | シート列名・入力元 | 備考 |
+|---|---|---|
+| `project_key` | 登録したプロジェクトの内部キー |  |
+| `source_row_no` | Connectionsシート行番号 | 1始まり。 |
+| `sender_circuit_id` | `Sender Circuit ID (sCID)` |  |
+| `receiver_circuit_id` | `Receiver Circuit ID (rCID)` |  |
+| `sender_relation` | `sCID relation` / `Sender Relation` | 先頭のアポストロフィを除去。 |
+| `receiver_relation` | `rCID relation` / `Receiver Relation` | 先頭のアポストロフィを除去。 |
+| `sender_notation` | `Notation of sCID in Literature` |  |
+| `receiver_notation` | `Notation of rCID in Literature` |  |
+| `reference_id` | `Reference ID` | プレースホルダは `NULL`。 |
+| `taxon` | `Taxon` | プレースホルダは `NULL`。 |
+| `measurement_method` | `Measurement method` |  |
+| `pointers_on_literature` | `Pointers on literature` |  |
+| `pointers_on_figure` | `Pointers on figure` |  |
+| `in_depth_literature` | `In-depth literature` |  |
+| `size` | `Size` |  |
+| `comments` | `Comments` | 原文を保持。 |
+| `derived_flow` | `Comments` から導出 | `Feedforward` または `Feedback`。 |
+| `approval_status` | 分類結果 | BIF正本では `approved`、通常BRAでは `unverified`。 |
+| `approval_source` | 分類結果 | BIF正本では自身の `project_id`。 |
+| `verified_at` | インポート時刻 | BIF正本で設定。 |
+| `contributor` | `Contributor`、空なら `--contributor` |  |
+| `extra` | 解釈対象外列 | JSONB。 |
+
+`connection_key` はDBで採番され、AGEエッジとの結合に使う。
 
 ### グラフ層: `PROJECTS`
 
@@ -129,24 +198,38 @@ ConnectionsシートはSQL層には保存せず、AGE層へ Circuit間の `PROJE
 | エッジプロパティ名 | シート列名・入力元 | 備考 |
 |---|---|---|
 | `project_id` | `--project_id` | 整合性照合と削除範囲の基準。 |
-| `sender_relation` | `sCID relation` / `Sender Relation` | 先頭のアポストロフィを除去。`=`, `<`, `>`。 |
-| `receiver_relation` | `rCID relation` / `Receiver Relation` | 先頭のアポストロフィを除去。`=`, `<`, `>`。 |
-| `reference_id` | `Reference ID` | プレースホルダは `NULL`。 |
-| `taxon` | `Taxon` | プレースホルダは `NULL`。 |
-| `measurement_method` | `Measurement method` |  |
-| `comments` | `Comments` | 原文を保持。 |
+| `connection_key` | `bradb_connections.connection_key` | SQLレコードとの結合キー。 |
 | `derived_flow` | `Comments` から導出 | `Feedforward` または `Feedback`。 |
 | `approval_status` | 分類結果 | BIF正本では `approved`、通常BRAでは `unverified`。 |
-| `approval_source` | 分類結果 | BIF正本では自身の `project_id`。 |
-| `created_at` | インポート時刻 |  |
 
-次の列は読み込まれるが、現行実装ではSQL・AGEのどちらにも書き込まれない。
+AGEの `PROJECTS` エッジには `project_id`, `connection_key`, `derived_flow`, `approval_status` のみを持たせる。
+Sender/Receiver Circuit頂点が存在しないとエッジを作成できず、SQL/AGEの件数照合で不整合として検出する。
 
-- `Pointers on literature`
-- `Pointers on figure`
-- Connectionsシートの `Contributor`
+`Pointers on literature`, `Pointers on figure`, `Contributor` はSQLテーブルに保存されるが、
+AGEエッジには保存されない。`extra` にはスコア・レビュー情報など、その他の未解釈列が入る。
 
 ## 6. FRGシート
+
+### SQL層: `bradb_bra_nodes`
+
+ノード属性の現行値を保持するテーブル。
+
+| DBカラム名 | シート列名・入力元 | 備考 |
+|---|---|---|
+| `project_key`, `node_id`, `source_row_no` | プロジェクト内部キー、`Node ID`、FRG行番号 | `(project_key, node_id)` がキー。 |
+| `node_role` | `Node ID` の接頭辞 | `R.` = Requirement, `C.` = Capability, `U.` = Uniform, `A.` = Assembly。 |
+| `capability`, `mechanism` | `Capability&Mechanism` | 区切りで分割。後半はMechanism。 |
+| `requirements` | `Requirements` |  |
+| `output_semantics` | `Output Semantics` |  |
+| `interface` | `Interface` | `Projected Circuits`とは別列。 |
+| `implementation` | `Implementation` |  |
+| `region_category` | `Region Category` | DDL v4.6の制約値に正規化。 |
+| `circuit_id` | `Circuit ID` |  |
+| `comments` | `Comments` | 現行値テーブルに保存。 |
+| `extra` | 解釈対象外列 | JSONB。 |
+| `contributor` | Projectシート優先のContributor / `--contributor` |  |
+| `current_version` | DB初期値・更新処理 | 新規時は1、再取込更新時は加算。 |
+| `created_at`, `updated_at` | DB |  |
 
 ### SQL層: `bradb_bra_node_history`
 
@@ -158,17 +241,17 @@ ConnectionsシートはSQL層には保存せず、AGE層へ Circuit間の `PROJE
 | `project_key` | 登録したプロジェクトの内部キー |  |
 | `version` | 固定値 | `1`。 |
 | `node_role` | `Node ID` の接頭辞 | `R.` = Requirement, `C.` = Capability, `U.` = Uniform, `A.` = Assembly。 |
-| `capability` | `Capability and Mechanism` | 区切り文字より前。 |
-| `implementation` | `Capability and Mechanism` | 区切り文字より後。 |
+| `capability` | `Capability&Mechanism` | 区切り前。 |
+| `implementation` | `Implementation` |  |
 | `requirements` | `Requirements` |  |
 | `output_semantics` | `Output Semantics` |  |
-| `interface` | `Projected Circuits` | 生テキスト。 |
-| `region_category` | 入力なし | 現行CSV入力では `NULL`。 |
+| `interface` | `Interface` |  |
+| `region_category` | `Region Category` | 正規化後の値。 |
 | `change_type` | 固定値 | `import`。 |
-| `changed_by` | `--contributor` |  |
+| `changed_by` | Project第1表 `Contributor`、なければ `--contributor` |  |
 | `change_note` | 固定値 | `Initial import`。 |
 
-`Comments` はデータクラスへ読み込まれるが、SQL履歴には保存されない。
+履歴テーブルには `Comments`, `Circuit ID`, `mechanism`, `extra` は保存されない。
 
 ### グラフ層: `BRANode`
 
@@ -177,30 +260,22 @@ ConnectionsシートはSQL層には保存せず、AGE層へ Circuit間の `PROJE
 | `node_id` | `Node ID` |
 | `project_id` | `--project_id` |
 | `node_role` | `Node ID` の接頭辞から判定 |
-| `capability` | `Capability and Mechanism` の前半 |
-| `implementation` | `Capability and Mechanism` の後半 |
-| `requirements` | `Requirements` |
-| `output_semantics` | `Output Semantics` |
-| `interface` | `Projected Circuits` の生テキスト |
-| `region_category` | 入力なし。`NULL`。 |
-| `comments` | **保存されない** |
-| `current_version` | 固定値 `1` |
-| `contributor` | `--contributor` |
-| `created_at` | インポート時刻 |
-| `updated_at` | インポート時刻 |
 
-注意: `BRANode.comments` はデータクラスへ読み込まれるが、現行 `write_to_age()` のプロパティ一覧に含まれない。このため、FRGの `Comments` は現在SQL・AGEのどちらにも永続化されない。
+AGEのBRANodeは構造探索用の頂点であり、属性の正はSQLの `bradb_bra_nodes`。
+そのためFRGの属性はAGEへ複製しない。
 
 ### グラフ層: FRG由来エッジ
 
 | エッジラベル | 始点 → 終点 | シート列 | プロパティ・備考 |
 |---|---|---|---|
-| `SUBNODE` | `BRANode` → `BRANode` | `Subnodes` | `order` はカンマ区切りの並び順（1始まり）。 |
-| `PROJECTS_TO` | `BRANode` → node_idを持つノード | `Projected Circuits` | エッジプロパティなし。 |
+| `SUBNODE` | `BRANode` → `BRANode` | `Subnodes` | `order` はセミコロン区切りの並び順（1始まり）。 |
+| `PROJECTS_TO` | `BRANode` → Circuit頂点 | `Projected Circuits` | まずCircuit IDで照合。見つからない場合は同一プロジェクトのBRANode IDを試す。 |
 | `MAPS_TO_BIF` | Uniform `BRANode` → `BIFCircuit` | `Circuit ID` | 承認済みBIFに一致した場合。 |
 | `MAPS_TO_LOCAL` | Uniform `BRANode` → `LocalCircuit` | `Circuit ID` | 承認済みBIFに一致しない場合。 |
 
 `Circuit ID` は `U.`（Uniform）ノードでのみ受理される。その他のロールに指定された場合は警告を出し、エッジを作成しない。
+FRGの `Projected Circuits` は列挙値ごとに `PROJECTS_TO` を作成し、終端はCircuit IDで照合する。
+`project_kind=bif` ではFRGシートを読み込まない。
 
 ## 7. インポートログ
 
@@ -216,4 +291,7 @@ ConnectionsシートはSQL層には保存せず、AGE層へ Circuit間の `PROJE
 | `records_skipped` | `0` |
 | `notes` | スクリプト版、`project_kind`、実行時刻 |
 
-`records_inserted` は全テーブル・全グラフ要素の合計ではなく、現行実装ではFRGノード件数である。したがって `project_kind=bif` ではCircuitやConnectionを投入していても `0` になりうる。
+`records_inserted` は全テーブル・全グラフ要素の合計ではなく、FRGノード件数。
+したがって `project_kind=bif` ではCircuitやConnectionを投入していても `0` になる。
+なお、現行コードは `notes` にインポーター版を `v3.3` と記録しているが、実ファイルの版は `v3.13`。
+ログの版数文字列は現行コード上の不整合である。
