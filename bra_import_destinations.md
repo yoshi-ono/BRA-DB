@@ -65,22 +65,29 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 
 ### SQL層
 
-| DBテーブル名 | DBカラム名 | シート列名・入力元 | 備考 |
+#### `bradb_literature`（共有文献マスタ）
+
+| DBカラム名 | シート列名・入力元 | 備考 |
 |---|---|---|---|
-| `bradb_literature` | `literature_id` | `Reference ID` | 競合時は既存文献を更新。 |
-| `bradb_literature` | `doi` | `DOI` |  |
-| `bradb_literature` | `url` | `Alternative URL` |  |
-| `bradb_literature` | `literature_type` | `Literature Type` |  |
-| `bradb_literature` | `bibtex` | `BibTeX` |  |
-| `bradb_literature` | `title` | `Title` |  |
-| `bradb_literature` | `authors` | `Authors` |  |
-| `bradb_literature` | `journal_name` | `Journal names` |  |
-| `bradb_literature` | `contributor` | `--contributor` |  |
-| `bradb_literature` | `extra` | 解釈対象外列 | JSONB。 |
-| `bradb_literature` | `source_row_no` | Referencesシート行番号 | 1始まり。 |
-| `bradb_project_literature` | `project_key` | 登録したプロジェクトの内部キー |  |
-| `bradb_project_literature` | `literature_key` | `Reference ID` から解決 |  |
-| `bradb_project_literature` | `contributor` | `--contributor` |  |
+| `literature_id` | `Reference ID` | 競合時は既存文献を更新。 |
+| `doi` | `DOI` |  |
+| `url` | `Alternative URL` |  |
+| `literature_type` | `Literature Type` |  |
+| `bibtex` | `BibTeX` |  |
+| `title` | `Title` |  |
+| `authors` | `Authors` |  |
+| `journal_name` | `Journal names` |  |
+| `contributor` | `--contributor` |  |
+| `extra` | 解釈対象外列 | JSONB。 |
+| `source_row_no` | Referencesシート行番号 | 1始まり。 |
+
+#### `bradb_project_literature`（プロジェクトと文献の関連）
+
+| DBカラム名 | シート列名・入力元 | 備考 |
+|---|---|---|
+| `project_key` | 登録したプロジェクトの内部キー |  |
+| `literature_key` | `Reference ID` から解決 |  |
+| `contributor` | `--contributor` |  |
 
 文献マスタは `literature_id` の競合時にシート値で更新する。`Doc. Link`, `BibTex link`, `Type`,
 `Project ID` は列として認識されるが、現行コードに保存先がなく `extra` にも入らない。
