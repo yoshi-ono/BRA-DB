@@ -23,6 +23,12 @@ Projectシートが存在しない場合は警告を出して読み取り範囲�
 データシートの解釈対象外列は本体テーブルの `extra` JSONB に保持する。ただし、列解決済みでも
 書き込み先がない列は `extra` に入らず、保存されない場合がある（各節参照）。
 
+### 入力項目の判定記号
+
+- `✓` 意味を解釈し、SQLカラムまたはAGE頂点・エッジに反映する。
+- `△` 意味は解釈しないが、非空値を `extra` JSONB に生値で保持する。
+- `×` このシート列の値は処理に使わず、`extra` にも保存しない。
+
 ## 2. Projectシート
 
 Projectシート第1表からプロジェクトメタ情報を読み、第2表の `Review End Line` で各データシートの
@@ -63,12 +69,21 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 
 ## 3. Referencesシート
 
+| 入力項目 | 判定 | 実際の扱い |
+|---|---|---|
+| `DOI` | ✓ | `bradb_literature.doi`。 |
+| `BibTex` | ✓ | `bradb_literature.bibtex`。 |
+| `Litterature type` | ✓ | `bradb_literature.literature_type`。綴り違いを含むヘッダー名を認識する。 |
+| `Alternative URL` | ✓ | `bradb_literature.url`。 |
+| `Contributor` | × | シート値は使わない。文献マスタの`contributor`にはCLIの`--contributor`を設定する。 |
+| `Project ID` | × | 列として認識するが値は使わず、`extra`にも保存しない。 |
+
 ### SQL層
 
 #### `bradb_literature`（共有文献マスタ）
 
 | DBカラム名 | シート列名・入力元 | 備考 |
-|---|---|---|---|
+|---|---|---|
 | `literature_id` | `Reference ID` | 競合時は既存文献を更新。 |
 | `doi` | `DOI` |  |
 | `url` | `Alternative URL` |  |
@@ -77,7 +92,7 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 | `title` | `Title` |  |
 | `authors` | `Authors` |  |
 | `journal_name` | `Journal names` |  |
-| `contributor` | `--contributor` |  |
+| `contributor` | CLIの `--contributor` | Referencesシートの `Contributor` 列は使わない。 |
 | `extra` | 解釈対象外列 | JSONB。 |
 | `source_row_no` | Referencesシート行番号 | 1始まり。 |
 
@@ -87,13 +102,31 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 |---|---|---|
 | `project_key` | 登録したプロジェクトの内部キー |  |
 | `literature_key` | `Reference ID` から解決 |  |
-| `contributor` | `--contributor` |  |
+| `contributor` | Project第1表の `Contributor`、なければCLIの `--contributor` |  |
 
 文献マスタは `literature_id` の競合時にシート値で更新する。`Doc. Link`, `BibTex link`, `Type`,
 `Project ID` は列として認識されるが、現行コードに保存先がなく `extra` にも入らない。
 グラフ層への書き込みはない。
 
 ## 4. Circuitsシート
+
+| 入力項目 | 判定 | 実際の扱い |
+|---|---|---|
+| `Circuit ID` | ✓ | Circuitのキー。SQLに保存し、AGE頂点の照合にも使う。承認済みBIFと一致したBRA行は既存正本を参照する。 |
+| `Source of ID` | ✓ | 正規化してSQL/AGEに保存する。Local/BIF分類条件には使わない。 |
+| `Names` | ✓ | SQL/AGEに保存する。 |
+| `DHBA: graph_order` | ✓ | 数値化してSQLに保存する。 |
+| `Sub-Circuits` | ✓ | SQLのJSON配列とAGEの`HAS_SUBCIRCUIT`エッジに反映する。 |
+| `Super Class` | × | 読み込み対象だがDB/AGEへ保存せず、`extra`にも残らない。 |
+| `Uniform` | ✓ | 真偽値化してSQL/AGEに保存する。 |
+| `Transmitter` | ✓ | SQL/AGEに保存する。 |
+| `Modulation Type` | ✓ | SQLに保存する。 |
+| `Size` | ✓ | SQLに保存する。 |
+| `Output Semantics (0)` | ✓ | SQLに保存する。 |
+| `Physiological Data` | ✓ | SQLに保存する。 |
+| `Comments` | ✓ | SQLに保存する。 |
+| `Contributor` | ✓ | SQLに保存する。空ならCLIの`--contributor`を使う。 |
+| `Project ID` | × | 列として認識するが値は使わず、`extra`にも保存しない。 |
 
 Circuitsシートは `Source of ID` で投入対象を絞らず、Circuit IDがある全行を読み込む。読み込み後の分類は次のとおり。
 
@@ -165,6 +198,25 @@ SQL属性用のメタデータである。
 
 ## 5. Connectionsシート
 
+| 入力項目 | 判定 | 実際の扱い |
+|---|---|---|
+| `Sender Circuit ID (sCID)` | ✓ | SQLに保存し、AGE `PROJECTS` の始点に使う。 |
+| `sCID relation` | ✓ | 正規化してSQLに保存する。 |
+| `Notation of sCID in Literature` | ✓ | SQLに保存する。 |
+| `Receiver Circuit ID (rCID)` | ✓ | SQLに保存し、AGE `PROJECTS` の終点に使う。 |
+| `rCID relation` | ✓ | 正規化してSQLに保存する。 |
+| `Notation of rCID in Literature` | ✓ | SQLに保存する。 |
+| `Size` | ✓ | SQLに保存する。 |
+| `Comments` | ✓ | 原文をSQLに保存し、`Feedforward` / `Feedback`を導出する。 |
+| `Reference ID` | ✓ | SQLに保存する。 |
+| `Taxon` | ✓ | SQLに保存する。 |
+| `Measurement method` | ✓ | SQLに保存する。 |
+| `Pointers on literature` | ✓ | SQLに保存する。 |
+| `Pointers on figure` | ✓ | SQLに保存する。 |
+| `In-depth literature` | ✓ | SQLに保存する。 |
+| `Contributor` | ✓ | SQLに保存する。空ならCLIの`--contributor`を使う。 |
+| `Project ID` | △ | 意味解釈やプロジェクト照合には使わず、非空値を`bradb_connections.extra`に生値で保持する。 |
+
 Connectionsシートは属性をSQL層の `bradb_connections` に保存し、AGE層にはCircuit間の
 `PROJECTS` エッジを作成する。Sender/Receiver両方がある行だけを取り込む。
 列位置は原則としてヘッダー名から解決し、解決できない列だけ既定位置を使う。
@@ -216,6 +268,19 @@ Sender/Receiver Circuit頂点が存在しないとエッジを作成できず、
 AGEエッジには保存されない。`extra` にはスコア・レビュー情報など、その他の未解釈列が入る。
 
 ## 6. FRGシート
+
+| 入力項目 | 判定 | 実際の扱い |
+|---|---|---|
+| `Node ID` | ✓ | SQL/AGEに保存し、接頭辞からノード種別を決める。 |
+| `Subnodes` | ✓ | `SUBNODE`エッジに変換する。元の列値自体はSQL/`extra`には保存しない。 |
+| `Circuit ID` | ✓ | `bradb_bra_nodes.circuit_id`に保存する。Uniformノードでは`MAPS_TO_BIF`または`MAPS_TO_LOCAL`エッジにも使う。 |
+| `Projected Circuits` | ✓ | `PROJECTS_TO`エッジに変換する。元の列値自体はSQL/`extra`には保存しない。 |
+| `Capability&Mechanism` | ✓ | 分割して`capability`と`mechanism`に保存する。履歴テーブルには`mechanism`を保存しない。 |
+| `Implementation of Uniform Circuit` | △ | この列は意味解釈せず、`extra`に生値で保持する。`implementation`カラムは別列`Implementation`から取得する。 |
+| `Requirements Realization by Interface` | △ | 意味解釈せず、`extra`に生値で保持する。 |
+| `Requirements` | ✓ | SQLの現行値・履歴テーブルに保存する。 |
+| `Output Semantics` | ✓ | SQLの現行値・履歴テーブルに保存する。 |
+| `Comments` | ✓ | SQLの現行値テーブルに保存する。履歴テーブル/AGEには保存しない。 |
 
 ### SQL層: `bradb_bra_nodes`
 
