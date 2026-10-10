@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.13
+BRA-DB インポートスクリプト v3.14
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,18 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.14 (2026-10-06): WholeBIF取り込み時の整合性チェック失敗を修正（小野寺さん報告）
+        - 参照先Circuitが無いエッジ（データ欠落）と、参照先はあるのに作成できない
+          エッジ（実装不具合）を区別するようにした。前者は作成を試みず警告に集約し、
+          整合性チェックの期待値から除く。後者は従来どおりエラーにする。
+          従来はどちらも区別されず、WholeBIF では Sub-Circuit 269件・Connection 32件の
+          参照欠落だけで整合性チェックが失敗し、全体がROLLBACKしていた。
+        - 参照先の判定はDB上の全Circuit（他プロジェクト定義分を含む）に対して行う。
+        - HAS_SUBCIRCUIT の照合を当該プロジェクトの親Circuitに限定した
+          （従来は全プロジェクトの本数を数えており、不足を見逃しうる状態だった）。
+        - 行単位の警告（Relation未記載、エラー120/121/202/224/252、graph_order 変換）を
+          種類ごとの件数と例5件に集約した。WholeBIFでは4,000行超のログが数十行になる。
+          行ごとの詳細は DEBUG レベルで出力する。
     v3.13 (2026-09-26): BIFモードの不具合修正（小野寺さん報告）
         - エラー203（SenderがUniform Circuitでない）の検査を撤去。203は廃止済みで、
           Collection Circuit を起点とする投射が実データで使われている。
@@ -590,6 +602,8 @@ class ProjectBundle:
     sheet_headers: dict = field(default_factory=dict)    # {sheet: {"columns":[...], "mapped":{...}}}
     sheet_meta_rows: list = field(default_factory=list)  # Projectシートの原本（縦持ち）
     literatures: list = field(default_factory=list)      # LiteratureData[]
+    # v3.14: グラフ書き込みの結果（整合性チェックの期待値に使う）
+    edge_stats: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -1026,7 +1040,7 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
             try:
                 graph_order = float(graph_order_str) if graph_order_str.strip() else None
             except ValueError:
-                logger.warning(f"graph_orderを数値変換できません（'{graph_order_str}'）: {circuit_id}。Noneとして扱います")
+                _agg_warn("graph_orderを数値変換できずNoneとして扱った", f"{circuit_id}='{graph_order_str}'")
                 graph_order = None
 
             region, layer = _split_region_layer(circuit_id, id_format)
@@ -1113,6 +1127,30 @@ def _derive_flow(comments: str) -> Optional[str]:
 
 
 _RESOLVE_CACHE: dict = {}
+
+# v3.14: 行単位で大量に出る警告を種類ごとに集約する。
+# WholeBIF（Connection 742件）では Relation未記載だけで1,420行出ており、
+# ログが4,000行を超えて本当に見るべきエラーが埋もれていた。
+# 行ごとの詳細は DEBUG レベルで出す（--verbose 相当で確認可能）。
+_WARN_AGG: dict = {}
+
+
+def _agg_warn(category: str, example: str) -> None:
+    """警告を種類ごとに数え、例を数件だけ保持する。行ごとの詳細はDEBUGへ。"""
+    entry = _WARN_AGG.setdefault(category, {"count": 0, "examples": []})
+    entry["count"] += 1
+    if len(entry["examples"]) < 5:
+        entry["examples"].append(example)
+    logger.debug(f"{category}: {example}")
+
+
+def _flush_warnings(stage: str) -> None:
+    """集約した警告を種類ごとに1行で出力する。"""
+    for category, entry in _WARN_AGG.items():
+        more = " …" if entry["count"] > len(entry["examples"]) else ""
+        logger.warning(f"[{stage}] {category}: {entry['count']}件"
+                       f"（例: {', '.join(entry['examples'])}{more}）")
+    _WARN_AGG.clear()
 
 
 def _resolve_columns(header: list, matchers: list, fallback: dict,
@@ -1476,7 +1514,7 @@ def validate(bundle: ProjectBundle) -> None:
             errors.append(f"local_circuits[{i}]: circuit_kindが不正: {lc.circuit_kind}")
         if not lc.is_uniform and not lc.sub_circuit_ids:
             # オントロジー 4.1.2: Collection CircuitはSub-Circuitsで構成要素を定義する
-            logger.warning(f"Circuit {lc.circuit_id}: 非UniformだがSub-Circuits未記載（エラー120相当）")
+            _agg_warn("非UniformだがSub-Circuits未記載（エラー120相当）", lc.circuit_id)
 
     # Connection検証。
     # v3.13: 「SenderはUniform Circuitでなければならない（エラー203）」の検査を撤去した。
@@ -1491,22 +1529,27 @@ def validate(bundle: ProjectBundle) -> None:
             errors.append(f"connections[{i}]: Receiver Circuit IDが空です（エラー219相当）")
         # 他プロジェクトで定義されたCircuitを参照する場合があるため、警告に留める
         if cn.sender_circuit_id and cn.sender_circuit_id not in defined_ids:
-            logger.warning(
-                f"connections[{i}]: Sender {cn.sender_circuit_id} が"
-                "Circuitsシートに未定義です（エラー202相当）"
-            )
+            _agg_warn("SenderがCircuitsシートに未定義（エラー202相当）",
+                      f"[{i}]{cn.sender_circuit_id}")
         if cn.receiver_circuit_id and cn.receiver_circuit_id not in defined_ids:
-            logger.warning(
-                f"connections[{i}]: Receiver {cn.receiver_circuit_id} が"
-                "Circuitsシートに未定義です（エラー224相当）"
-            )
+            _agg_warn("ReceiverがCircuitsシートに未定義（エラー224相当）",
+                      f"[{i}]{cn.receiver_circuit_id}")
         for label, rel in (("Sender", cn.sender_relation), ("Receiver", cn.receiver_relation)):
             if rel is None:
-                logger.warning(f"connections[{i}]: {label} Relation未記載（必須項目）")
+                _agg_warn(f"{label} Relation未記載（必須項目）", f"[{i}]")
             elif rel not in VALID_RELATION_SYMBOLS:
                 errors.append(f"connections[{i}]: {label} Relationが不正: {rel}")
         if not cn.reference_id:
-            logger.warning(f"connections[{i}]: Reference ID未記載（エラー252相当）")
+            _agg_warn("Reference ID未記載（エラー252相当）", f"[{i}]")
+
+    # Sub-Circuits の参照先がCircuitsシートに未定義（エラー121相当）
+    for lc in bundle.local_circuits:
+        for child in (lc.sub_circuit_ids or []):
+            if child not in defined_ids:
+                _agg_warn("Sub-CircuitがCircuitsシートに未定義（エラー121相当）",
+                          f"{lc.circuit_id}->{child}")
+
+    _flush_warnings("検証")
 
     if errors:
         raise ValueError("バリデーションエラー:\n" + "\n".join(f"  - {e}" for e in errors))
@@ -1923,6 +1966,19 @@ def _cypher_string_literal(s: str) -> str:
     return "'" + out + "'"
 
 
+def _agtype_str(v) -> str:
+    """AGEが返す agtype の文字列値（例: '"ITc_ex"'）を Python の str に戻す。"""
+    if v is None:
+        return ""
+    t = str(v)
+    if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
+        try:
+            return json.loads(t)
+        except ValueError:
+            return t[1:-1]
+    return t
+
+
 def _cypher_value(v) -> str:
     """Pythonの値を Cypher リテラル表記へ変換する。
 
@@ -2034,56 +2090,84 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
     # 従来はSQL層のJSONB配列だけで、グラフ層に包含関係が存在しなかった。
     # 包含は木ではなくDAG（同一Circuitが複数の親に属しうる）ため、
     # 親子の組ごとに独立したエッジを張る。
-    n_sub, missing = 0, []
+    # v3.14: 参照先Circuitの存在をAGE層で先に確認し、
+    #   ・参照先が無い（データ欠落）       → 作成を試みず、警告に集約する
+    #   ・参照先はあるのに作成できない     → 実装上の不具合としてエラーにする
+    # を区別する。従来はどちらも同じ「作成できず」で、整合性チェックが
+    # データ欠落だけで失敗していた（WholeBIF: Sub-Circuit 269件 / Connection 32件）。
+    # 参照先は当該シートに限らず、DBに既に存在するCircuit（他プロジェクト定義分）も含む。
+    cur.execute("""
+        SELECT * FROM cypher('bradb_graph', $$
+            MATCH (c) WHERE c.circuit_id IS NOT NULL
+            RETURN c.circuit_id
+        $$) AS (cid agtype)
+    """)
+    existing = {_agtype_str(r["cid"]) for r in cur.fetchall()}
+
+    def _create_edge(cypher: str) -> bool:
+        cur.execute(f"""
+            SELECT * FROM cypher('bradb_graph', $$
+                {cypher}
+            $$) AS (e agtype)
+        """)
+        return bool(cur.fetchall())
+
+    # v3.8: Circuit の包含関係（Sub-Circuits）を HAS_SUBCIRCUIT エッジにする。
+    # 包含は木ではなくDAG（同一Circuitが複数の親に属しうる）ため、
+    # 親子の組ごとに独立したエッジを張る。
+    sub = {"attempted": 0, "created": 0, "unresolved": [], "failed": []}
     for lc in bundle.local_circuits:
-        if not lc.sub_circuit_ids:
-            continue
-        parent = _cypher_value(lc.circuit_id)
-        for order_idx, child_id in enumerate(lc.sub_circuit_ids, start=1):
-            child = _cypher_value(child_id)
+        for order_idx, child_id in enumerate(lc.sub_circuit_ids or [], start=1):
+            if lc.circuit_id not in existing or child_id not in existing:
+                sub["unresolved"].append(f"{lc.circuit_id}->{child_id}")
+                continue
+            sub["attempted"] += 1
             props = _cypher_props({"order": order_idx})
-            cur.execute(f"""
-                SELECT * FROM cypher('bradb_graph', $$
-                    MATCH (p {{circuit_id: {parent}}}), (c {{circuit_id: {child}}})
-                    CREATE (p)-[e:HAS_SUBCIRCUIT {props}]->(c)
-                    RETURN e
-                $$) AS (e agtype)
-            """)
-            if cur.fetchall():
-                n_sub += 1
+            if _create_edge(f"""MATCH (p {{circuit_id: {_cypher_value(lc.circuit_id)}}}),
+                                      (c {{circuit_id: {_cypher_value(child_id)}}})
+                                CREATE (p)-[e:HAS_SUBCIRCUIT {props}]->(c)
+                                RETURN e"""):
+                sub["created"] += 1
             else:
-                missing.append((lc.circuit_id, child_id))
-    if n_sub or missing:
-        logger.info(f"HAS_SUBCIRCUIT {n_sub}件 INSERT完了")
-    if missing:
-        logger.warning(
-            f"Sub-Circuitの参照先が見つからずエッジを作成できませんでした: {len(missing)}件"
-            f"（例: {missing[0][0]} -> {missing[0][1]}）。"
-            "他プロジェクトで定義されたCircuitを参照している可能性があります"
-        )
+                sub["failed"].append(f"{lc.circuit_id}->{child_id}")
+    logger.info(f"HAS_SUBCIRCUIT {sub['created']}/{sub['attempted']}件 INSERT完了"
+                + (f"（参照先なしで省略 {len(sub['unresolved'])}件）" if sub["unresolved"] else ""))
+    for x in sub["unresolved"]:
+        _agg_warn("Sub-Circuitの参照先がDBに存在せずエッジを省略", x)
 
     # v3.1: Connectionsシート由来の投射を PROJECTS エッジとして書き込む。
     # Circuit → Circuit の関係であり、FRGの PROJECTS_TO（BRANode間）とは別種。
-    for cn in bundle.connections:
-        s_key = _cypher_value(cn.sender_circuit_id)
-        r_key = _cypher_value(cn.receiver_circuit_id)
+    con = {"attempted": 0, "created": 0, "unresolved": [], "failed": []}
+    for i, cn in enumerate(bundle.connections):
+        if cn.sender_circuit_id not in existing or cn.receiver_circuit_id not in existing:
+            con["unresolved"].append(f"[{i}]{cn.sender_circuit_id}->{cn.receiver_circuit_id}")
+            continue
+        con["attempted"] += 1
         # v3.2: 属性は bradb_connections（SQL層）が正。
         # AGE層は構造と、描画・探索に要る最小限のみを持つ。
-        # SQLとAGEに同じ属性を持たせない（v3.0 決定③の趣旨）。
         props = _cypher_props({
             "project_id":      bundle.project.project_id,  # スコープ絞り込み・削除範囲
             "connection_key":  cn.connection_key,          # bradb_connections への結合キー
             "derived_flow":    cn.derived_flow,            # 可視化のFF/FB色分け
             "approval_status": cn.approval_status,         # グラフ探索時の絞り込み
         })
-        cur.execute(f"""
-            SELECT * FROM cypher('bradb_graph', $$
-                MATCH (s {{circuit_id: {s_key}}}), (r {{circuit_id: {r_key}}})
-                CREATE (s)-[e:PROJECTS {props}]->(r)
-                RETURN e
-            $$) AS (e agtype)
-        """)
-    logger.info(f"PROJECTS（Connection） {len(bundle.connections)}件 INSERT完了")
+        if _create_edge(f"""MATCH (s {{circuit_id: {_cypher_value(cn.sender_circuit_id)}}}),
+                                  (r {{circuit_id: {_cypher_value(cn.receiver_circuit_id)}}})
+                            CREATE (s)-[e:PROJECTS {props}]->(r)
+                            RETURN e"""):
+            con["created"] += 1
+        else:
+            con["failed"].append(f"[{i}]{cn.sender_circuit_id}->{cn.receiver_circuit_id}")
+    logger.info(f"PROJECTS（Connection） {con['created']}/{con['attempted']}件 INSERT完了"
+                + (f"（参照先なしで省略 {len(con['unresolved'])}件）" if con["unresolved"] else ""))
+    for x in con["unresolved"]:
+        _agg_warn("Connectionの参照先がDBに存在せずエッジを省略", x)
+
+    _flush_warnings("グラフ書き込み")
+    for label, st in (("HAS_SUBCIRCUIT", sub), ("PROJECTS", con)):
+        for x in st["failed"]:
+            logger.error(f"{label}: 参照先は存在するがエッジを作成できませんでした: {x}")
+    bundle.edge_stats = {"HAS_SUBCIRCUIT": sub, "PROJECTS": con}
 
     # v3.6: 種別ごとの内訳と、作成できなかったエッジを明示する。
     # 従来は合計件数だけを出しており、1本も作成されていなくても気づけなかった。
@@ -2428,6 +2512,7 @@ def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> boo
             WHERE p.project_id = %s
         """, (bundle.project.project_id,))
         sql_conn = cur.fetchone()["cnt"]
+        attempted_conn = (bundle.edge_stats.get("PROJECTS") or {}).get("attempted", expected_conn)
         logger.info(f"Connection照合: 期待={expected_conn}, "
                     f"SQL={sql_conn}, AGE PROJECTS={age_conn}")
         if sql_conn != expected_conn:
@@ -2435,9 +2520,11 @@ def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> boo
                 f"整合性チェック失敗（Connection/SQL）: 期待={expected_conn}, SQL={sql_conn}"
             )
             ok = False
-        if age_conn != expected_conn:
+        # v3.14: AGE側は「参照先が存在し作成を試みた件数」と照合する。
+        # 参照先なしで省略したものは警告済みのため、ここでは失敗扱いにしない。
+        if age_conn != attempted_conn:
             logger.error(
-                f"整合性チェック失敗（Connection/AGE）: 期待={expected_conn}, AGE={age_conn}。"
+                f"整合性チェック失敗（Connection/AGE）: 作成対象={attempted_conn}, AGE={age_conn}。"
                 "Sender/ReceiverのCircuit頂点が未作成だとエッジが作られません"
             )
             ok = False
@@ -2464,18 +2551,20 @@ def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> boo
                 ok = False
 
     # --- HAS_SUBCIRCUIT: Circuit包含関係の本数を照合する ---
-    expected_sub = sum(len(lc.sub_circuit_ids or []) for lc in bundle.local_circuits)
+    expected_sub = (bundle.edge_stats.get("HAS_SUBCIRCUIT") or {}).get(
+        "attempted", sum(len(lc.sub_circuit_ids or []) for lc in bundle.local_circuits))
     if expected_sub:
-        cur.execute("""
+        cur.execute(f"""
             SELECT cnt::text::int AS cnt
             FROM cypher('bradb_graph', $$
-                MATCH ()-[e:HAS_SUBCIRCUIT]->()
+                MATCH (p)-[e:HAS_SUBCIRCUIT]->()
+                WHERE p.origin_project_id = {_cypher_value(bundle.project.project_id)}
                 RETURN count(e)
             $$) AS (cnt agtype)
         """)
         actual_sub = cur.fetchone()["cnt"]
-        logger.info(f"エッジ照合 HAS_SUBCIRCUIT: 期待={expected_sub}, AGE={actual_sub}")
-        if actual_sub < expected_sub:
+        logger.info(f"エッジ照合 HAS_SUBCIRCUIT: 作成対象={expected_sub}, AGE={actual_sub}")
+        if actual_sub != expected_sub:
             logger.error(
                 f"整合性チェック失敗（HAS_SUBCIRCUIT）: 期待={expected_sub}, AGE={actual_sub}。"
                 "Sub-Circuitの参照先Circuitが未作成の可能性があります"
