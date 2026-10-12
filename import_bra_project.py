@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.14
+BRA-DB インポートスクリプト v3.15
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,17 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.15 (2026-10-11): 参照先Circuitの未定義警告を整理（小野寺さん報告）
+        - エラー121/202/224相当の警告を、当プロジェクトのCircuitsシートではなく
+          DB上の全Circuitに照らして出すようにした。WholeBIF など事前登録済みの
+          Circuitを参照するのは正常な形であり、従来はこれも「未定義」と警告していた
+          （YS24: Receiver 18件・Sender 4件・Sub-Circuit 4件。いずれもWholeBIFで解決済み）。
+        - 他プロジェクト定義のCircuitへの参照は、定義元ごとの件数をINFOで1行出す。
+        - DBにも存在しない参照のみを警告とし、エッジを作成しない（v3.14と同じ扱い）。
+          警告はSender（202）/ Receiver（224）/ Sub-Circuit（121）に分けて集約する。
+        - 運用上の前提: WholeBIF などのBIF正本は、それを参照するプロジェクトより先に
+          登録しておく。BIF正本を --replace で入れ替えた場合は、参照する側の
+          プロジェクトも再取り込みする（入れ替えで参照先のエッジが外れるため）。
     v3.14 (2026-10-06): WholeBIF取り込み時の整合性チェック失敗を修正（小野寺さん報告）
         - 参照先Circuitが無いエッジ（データ欠落）と、参照先はあるのに作成できない
           エッジ（実装不具合）を区別するようにした。前者は作成を試みず警告に集約し、
@@ -1520,20 +1531,15 @@ def validate(bundle: ProjectBundle) -> None:
     # v3.13: 「SenderはUniform Circuitでなければならない（エラー203）」の検査を撤去した。
     # エラーコード203は廃止されており、Collection Circuit を投射の起点とする記述が
     # 実データで正当に使われている（例: LEC_s, LEC.L2fan）。
-    # Circuitsシートに未定義のIDの検出（エラー202 / 224）は残す。
-    defined_ids = {lc.circuit_id for lc in bundle.local_circuits}
+    # v3.15: 参照先Circuitの存在検査（エラー202 / 224 / 121）はここでは行わない。
+    # 当プロジェクトのCircuitsシートだけを見ると、WholeBIF など事前登録済みの
+    # Circuit への参照まで「未定義」と判定してしまうため。
+    # DB上の全Circuitに照らした判定を write_to_age() で行う。
     for i, cn in enumerate(bundle.connections):
         if not cn.sender_circuit_id:
             errors.append(f"connections[{i}]: Sender Circuit IDが空です（エラー201相当）")
         if not cn.receiver_circuit_id:
             errors.append(f"connections[{i}]: Receiver Circuit IDが空です（エラー219相当）")
-        # 他プロジェクトで定義されたCircuitを参照する場合があるため、警告に留める
-        if cn.sender_circuit_id and cn.sender_circuit_id not in defined_ids:
-            _agg_warn("SenderがCircuitsシートに未定義（エラー202相当）",
-                      f"[{i}]{cn.sender_circuit_id}")
-        if cn.receiver_circuit_id and cn.receiver_circuit_id not in defined_ids:
-            _agg_warn("ReceiverがCircuitsシートに未定義（エラー224相当）",
-                      f"[{i}]{cn.receiver_circuit_id}")
         for label, rel in (("Sender", cn.sender_relation), ("Receiver", cn.receiver_relation)):
             if rel is None:
                 _agg_warn(f"{label} Relation未記載（必須項目）", f"[{i}]")
@@ -1541,13 +1547,6 @@ def validate(bundle: ProjectBundle) -> None:
                 errors.append(f"connections[{i}]: {label} Relationが不正: {rel}")
         if not cn.reference_id:
             _agg_warn("Reference ID未記載（エラー252相当）", f"[{i}]")
-
-    # Sub-Circuits の参照先がCircuitsシートに未定義（エラー121相当）
-    for lc in bundle.local_circuits:
-        for child in (lc.sub_circuit_ids or []):
-            if child not in defined_ids:
-                _agg_warn("Sub-CircuitがCircuitsシートに未定義（エラー121相当）",
-                          f"{lc.circuit_id}->{child}")
 
     _flush_warnings("検証")
 
@@ -2096,13 +2095,52 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
     # を区別する。従来はどちらも同じ「作成できず」で、整合性チェックが
     # データ欠落だけで失敗していた（WholeBIF: Sub-Circuit 269件 / Connection 32件）。
     # 参照先は当該シートに限らず、DBに既に存在するCircuit（他プロジェクト定義分）も含む。
+    # v3.15: 定義元プロジェクト（origin_project_id）もあわせて取得し、
+    # 他プロジェクト定義のCircuitへの参照を定義元ごとに集計できるようにする。
     cur.execute("""
         SELECT * FROM cypher('bradb_graph', $$
             MATCH (c) WHERE c.circuit_id IS NOT NULL
-            RETURN c.circuit_id
-        $$) AS (cid agtype)
+            RETURN c.circuit_id, c.origin_project_id
+        $$) AS (cid agtype, origin agtype)
     """)
-    existing = {_agtype_str(r["cid"]) for r in cur.fetchall()}
+    origin_of: dict = {}
+    for r in cur.fetchall():
+        cid = _agtype_str(r["cid"])
+        origin = _agtype_str(r["origin"])
+        # 同一circuit_idに参照専用ノード（定義元なし）が併存しうるため、定義元ありを優先
+        if origin or cid not in origin_of:
+            origin_of[cid] = origin
+    existing = set(origin_of)
+
+    # v3.15: 当プロジェクト外で定義されたCircuitへの参照を、DB上で解決できたか否かで分けて報告する。
+    #   ・解決できた（WholeBIF など事前登録済みのCircuit） → 正常。定義元ごとの件数をINFOで出す
+    #   ・解決できない                                     → データ欠落。エラー121/202/224相当として警告
+    # v3.14までは validate() で当プロジェクトのCircuitsシートだけを見ていたため、
+    # 前者まで「未定義」と警告していた（小野寺さん報告: YS24 で 202/224/121 が計26件）。
+    own_ids = {lc.circuit_id for lc in bundle.local_circuits}
+    ext_refs: dict = {}   # circuit_id -> {"Connection": n, "Sub-Circuit": n}
+    for cn in bundle.connections:
+        for cid in (cn.sender_circuit_id, cn.receiver_circuit_id):
+            if cid and cid not in own_ids:
+                ext_refs.setdefault(cid, collections.Counter())["Connection"] += 1
+    for lc in bundle.local_circuits:
+        for cid in (lc.sub_circuit_ids or []):
+            if cid not in own_ids:
+                ext_refs.setdefault(cid, collections.Counter())["Sub-Circuit"] += 1
+    if ext_refs:
+        resolved = sorted(c for c in ext_refs if c in existing)
+        missing = sorted(c for c in ext_refs if c not in existing)
+        by_origin = collections.Counter(origin_of[c] or "定義元不明" for c in resolved)
+        n_con = sum(ext_refs[c]["Connection"] for c in resolved)
+        n_sub = sum(ext_refs[c]["Sub-Circuit"] for c in resolved)
+        msg = f"他プロジェクト定義のCircuitを参照: {len(ext_refs)}種 → DB上で解決 {len(resolved)}種"
+        if resolved:
+            origins = ", ".join(f"{o}={n}種" for o, n in by_origin.most_common())
+            msg += f"（Connection {n_con}件, Sub-Circuit {n_sub}件; 定義元 {origins}）"
+        if missing:
+            # 未登録分の内訳（エラー121/202/224相当）は、エッジ作成後に警告として集約して出す
+            msg += f" / DBに未登録 {len(missing)}種"
+        logger.info(msg)
 
     def _create_edge(cypher: str) -> bool:
         cur.execute(f"""
@@ -2133,7 +2171,7 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
     logger.info(f"HAS_SUBCIRCUIT {sub['created']}/{sub['attempted']}件 INSERT完了"
                 + (f"（参照先なしで省略 {len(sub['unresolved'])}件）" if sub["unresolved"] else ""))
     for x in sub["unresolved"]:
-        _agg_warn("Sub-Circuitの参照先がDBに存在せずエッジを省略", x)
+        _agg_warn("Sub-CircuitがDBに未登録のためエッジを省略（エラー121相当）", x)
 
     # v3.1: Connectionsシート由来の投射を PROJECTS エッジとして書き込む。
     # Circuit → Circuit の関係であり、FRGの PROJECTS_TO（BRANode間）とは別種。
@@ -2160,8 +2198,14 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
             con["failed"].append(f"[{i}]{cn.sender_circuit_id}->{cn.receiver_circuit_id}")
     logger.info(f"PROJECTS（Connection） {con['created']}/{con['attempted']}件 INSERT完了"
                 + (f"（参照先なしで省略 {len(con['unresolved'])}件）" if con["unresolved"] else ""))
-    for x in con["unresolved"]:
-        _agg_warn("Connectionの参照先がDBに存在せずエッジを省略", x)
+    # v3.15: Sender / Receiver のどちらが欠けているかで分けて集計する（エラー202 / 224相当）
+    for i, cn in enumerate(bundle.connections):
+        if cn.sender_circuit_id not in existing:
+            _agg_warn("SenderがDBに未登録のためエッジを省略（エラー202相当）",
+                      f"[{i}]{cn.sender_circuit_id}")
+        if cn.receiver_circuit_id not in existing:
+            _agg_warn("ReceiverがDBに未登録のためエッジを省略（エラー224相当）",
+                      f"[{i}]{cn.receiver_circuit_id}")
 
     _flush_warnings("グラフ書き込み")
     for label, st in (("HAS_SUBCIRCUIT", sub), ("PROJECTS", con)):
