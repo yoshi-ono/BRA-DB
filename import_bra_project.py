@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.15
+BRA-DB インポートスクリプト v3.16
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,23 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.16 (2026-10-12): --replace で Circuit を削除せず更新するよう変更（小野寺さん提案）
+        - Circuit は他プロジェクトから circuit_id で参照される共有語彙のため、文献と同じく
+          --replace でも削除しない。従来は WholeBIF を入れ替えると、それを参照する
+          プロジェクト（YS24 等）の PROJECTS / HAS_SUBCIRCUIT / FRG のエッジが警告なく
+          外れていた（テストDBで再現: 参照側のエッジ6本が消失）。
+        - 入れ直すのは当プロジェクトに閉じたデータのみ（Connection、FRG、当プロジェクトが
+          張った HAS_SUBCIRCUIT、文献との対応、履歴・ログ）。
+        - bradb_projects も削除せず更新し、project_key を維持する（version を加算）。
+          従来は取り込むたびに project_key が変わり、Circuit の定義元が外れる原因になる。
+        - シートから外れたCircuit（ID変更・削除）は、参照が無ければ削除し、参照があれば
+          定義元と承認を外して（unverified）残したうえで、参照元プロジェクトを警告する。
+          承認済みのまま残すと、旧IDがBIFとして照合され続けるため。
+        - 他プロジェクトが定義済みのCircuitがシートにある場合、SQL層と同じくグラフ層でも
+          書き換えない（従来はAGE側だけ定義元を上書きしていた）。その Sub-Circuits も
+          定義元に従い、当プロジェクトからは HAS_SUBCIRCUIT を張らない。
+        - v3.15 の運用上の注記（BIF正本の入れ替え後に参照側を再取り込み）は不要になった。
+          例外はCircuit種別（bif/local）が変わる場合で、頂点を作り直すため警告を出す。
     v3.15 (2026-10-11): 参照先Circuitの未定義警告を整理（小野寺さん報告）
         - エラー121/202/224相当の警告を、当プロジェクトのCircuitsシートではなく
           DB上の全Circuitに照らして出すようにした。WholeBIF など事前登録済みの
@@ -615,6 +632,8 @@ class ProjectBundle:
     literatures: list = field(default_factory=list)      # LiteratureData[]
     # v3.14: グラフ書き込みの結果（整合性チェックの期待値に使う）
     edge_stats: dict = field(default_factory=dict)
+    # v3.16: シート上にあるが他プロジェクトが定義済みのため書き換えないCircuit
+    foreign_circuit_ids: set = field(default_factory=set)
 
 
 @dataclass
@@ -1742,7 +1761,27 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             import_status, version
         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                   'imported', 1)
-        RETURNING project_key
+        ON CONFLICT (project_id) DO UPDATE SET
+            project_kind     = EXCLUDED.project_kind,
+            roi_circuit_id   = EXCLUDED.roi_circuit_id,
+            roi_label        = EXCLUDED.roi_label,
+            tlf_description  = EXCLUDED.tlf_description,
+            tlf_label        = EXCLUDED.tlf_label,
+            contributor      = EXCLUDED.contributor,
+            contributors     = EXCLUDED.contributors,
+            description      = EXCLUDED.description,
+            root_node_id     = EXCLUDED.root_node_id,
+            source_file      = EXCLUDED.source_file,
+            cobrac_generated = EXCLUDED.cobrac_generated,
+            cultivate_source = EXCLUDED.cultivate_source,
+            sheet_headers    = EXCLUDED.sheet_headers,
+            sheet_meta       = EXCLUDED.sheet_meta,
+            bra_version      = EXCLUDED.bra_version,
+            public_comment   = EXCLUDED.public_comment,
+            import_status    = 'imported',
+            version          = bradb_projects.version + 1,
+            updated_at       = NOW()
+        RETURNING project_key, version, (xmax = 0) AS was_inserted
     """, (
         p.project_id, p.project_kind, p.roi_circuit_id, p.roi_label,
         p.tlf_description, p.tlf_label,
@@ -1753,8 +1792,15 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
         json.dumps(bundle.sheet_meta_rows, ensure_ascii=False) if bundle.sheet_meta_rows else None,
         p.bra_version, p.public_comment,
     ))
-    project_key = cur.fetchone()["project_key"]
-    logger.info(f"bradb_projects INSERT完了: project_key={project_key}")
+    # v3.16: --replace でもプロジェクト行を削除せず更新する（project_key を維持）。
+    # Circuit の定義元（origin_project_key）がプロジェクト行を指しているため、
+    # 行を作り直すと定義元が外れてしまう。
+    row = cur.fetchone()
+    project_key = row["project_key"]
+    if row["was_inserted"]:
+        logger.info(f"bradb_projects INSERT完了: project_key={project_key}")
+    else:
+        logger.info(f"bradb_projects 更新完了: project_key={project_key}（version {row['version']}）")
 
     # v3.3: 自プロジェクトが定義したCircuit（および定義元不明のもの）は更新する。
     # circuit_id はDB全体でUNIQUEな共有語彙のため、他プロジェクトが定義済みの
@@ -1817,6 +1863,8 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             n_updated += 1
     logger.info(f"bradb_local_circuits 書き込み完了: 新規{n_inserted}件 / 更新{n_updated}件"
                 + (f" / 他プロジェクト定義のためスキップ{len(foreign_ids)}件" if foreign_ids else ""))
+    # v3.16: グラフ層でも書き換えないよう引き渡す（従来はAGE側だけ定義元を上書きしていた）
+    bundle.foreign_circuit_ids = set(foreign_ids)
     if foreign_ids:
         logger.warning(
             f"他プロジェクトが定義済みのcircuit_idを{len(foreign_ids)}件スキップしました: "
@@ -2036,7 +2084,13 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
         """)
     logger.info(f"BRANode {len(bundle.nodes)}件 INSERT完了")
 
+    n_merged = 0
     for lc in bundle.local_circuits:
+        # v3.16: 他プロジェクトが定義済みのCircuitは、SQL層と同じくグラフ層でも書き換えない。
+        # 従来はAGE側だけ origin_project_id 等を上書きしており、定義元が食い違っていた。
+        if lc.circuit_id in bundle.foreign_circuit_ids:
+            continue
+        n_merged += 1
         # AGE は MERGE の ON CREATE SET / ON MATCH SET 副句を未サポート
         # （`ON` の位置で syntax error になる）。このため
         #   1) MERGE でノードを作成 or 一致（プロパティは付けない）
@@ -2074,7 +2128,9 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
                 RETURN lc
             $$) AS (lc agtype)
         """)
-    logger.info(f"Circuit {len(bundle.local_circuits)}件 MERGE完了")
+    logger.info(f"Circuit {n_merged}件 MERGE完了"
+                + (f"（他プロジェクト定義のため書き換えず {len(bundle.foreign_circuit_ids)}件）"
+                   if bundle.foreign_circuit_ids else ""))
 
     for circuit_id in bundle.bif_circuit_ids:
         key = _cypher_value(circuit_id)
@@ -2117,13 +2173,15 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
     #   ・解決できない                                     → データ欠落。エラー121/202/224相当として警告
     # v3.14までは validate() で当プロジェクトのCircuitsシートだけを見ていたため、
     # 前者まで「未定義」と警告していた（小野寺さん報告: YS24 で 202/224/121 が計26件）。
-    own_ids = {lc.circuit_id for lc in bundle.local_circuits}
+    own_ids = {lc.circuit_id for lc in bundle.local_circuits} - bundle.foreign_circuit_ids
     ext_refs: dict = {}   # circuit_id -> {"Connection": n, "Sub-Circuit": n}
     for cn in bundle.connections:
         for cid in (cn.sender_circuit_id, cn.receiver_circuit_id):
             if cid and cid not in own_ids:
                 ext_refs.setdefault(cid, collections.Counter())["Connection"] += 1
     for lc in bundle.local_circuits:
+        if lc.circuit_id in bundle.foreign_circuit_ids:
+            continue
         for cid in (lc.sub_circuit_ids or []):
             if cid not in own_ids:
                 ext_refs.setdefault(cid, collections.Counter())["Sub-Circuit"] += 1
@@ -2155,6 +2213,9 @@ def write_to_age(cur, bundle: ProjectBundle) -> None:
     # 親子の組ごとに独立したエッジを張る。
     sub = {"attempted": 0, "created": 0, "unresolved": [], "failed": []}
     for lc in bundle.local_circuits:
+        # v3.16: 他プロジェクト定義のCircuitの構成（Sub-Circuits）は定義元に従う
+        if lc.circuit_id in bundle.foreign_circuit_ids:
+            continue
         for order_idx, child_id in enumerate(lc.sub_circuit_ids or [], start=1):
             if lc.circuit_id not in existing or child_id not in existing:
                 sub["unresolved"].append(f"{lc.circuit_id}->{child_id}")
@@ -2376,18 +2437,26 @@ def _count_existing(cur, project_id: str) -> tuple:
 
 
 def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = False) -> None:
-    """同じ project_id の既存データを削除し、入れ直せる状態にする（--replace）。
+    """同じ project_id の既存データを入れ替えられる状態にする（--replace）。
 
-    部分更新ではなく総入れ替えにする理由:
-      Circuit ID は変わりうる（L5.A8m_L → L5IT.A8m_L）。部分更新では旧IDの行が
-      孤児として残り、領野Circuitの sub_circuit_ids も旧IDを指したままになる。
-      総入れ替えなら原理的に孤児が生まれない。
+    v3.16: Circuit は入れ替えず更新（UPSERT）する（小野寺さん提案）。
+      Circuit は他プロジェクトから circuit_id で参照される共有語彙であり、
+      文献（DOI単位の共有マスタ）と同じ扱いにする。従来の総入れ替えでは、
+      WholeBIF を入れ替えるたびに、それを参照する全プロジェクトのエッジが外れ、
+      再取り込みが必要になっていた。
+      削除して入れ直すのは、このプロジェクトに閉じたデータのみ:
+        Connection（SQL行・PROJECTSエッジ）、FRG（BRANode・SQL行）、
+        このプロジェクトが張った HAS_SUBCIRCUIT、文献との対応、履歴・ログ。
+      プロジェクト行（bradb_projects）も削除せず更新し、project_key を維持する。
 
-    削除範囲は approval_source（= project_id）と project_key で決まるため、
-    他プロジェクトのデータには触れない。通常のBRAプロジェクトのLocalCircuitは
-    approval_source が NULL であり、共有マスタとして残る（削除対象外）。
+    シートから外れたCircuit（ID変更・削除）の扱い:
+      承認済みのまま残すと、旧IDがBIFとして照合され続ける。そこで
+        ・他プロジェクトから参照されていない → 削除する
+        ・参照されている                     → 定義元と承認を外して残し、警告する
+                                               （参照側のエッジを壊さないため）
+      とする。従来の総入れ替えの目的（旧IDを孤児として残さない）はこれで保つ。
 
-    安全装置:
+    安全装置（従来どおり）:
       BIFは加算的に育つ前提のため、投入データが既存より少ない場合は
       部分エクスポートの誤投入を疑って中止する（--allow_shrink で解除）。
       Human-on-the-Loopのレビューコメントが残っている場合も中止する。
@@ -2423,10 +2492,9 @@ def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = Fals
             "必要な内容を退避し、コメントを削除してから再実行してください"
         )
 
-    src     = _cypher_value(pid)
     pid_lit = _cypher_value(pid)
 
-    # --- AGE層 ---
+    # --- AGE層: このプロジェクトが張ったエッジとBRANodeを外す（Circuit頂点は残す）---
     cur.execute(f"""
         SELECT * FROM cypher('bradb_graph', $$
             MATCH ()-[e:PROJECTS]->()
@@ -2434,14 +2502,13 @@ def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = Fals
             DELETE e
         $$) AS (result agtype)
     """)
-    for label in ("BIFCircuit", "LocalCircuit"):
-        cur.execute(f"""
-            SELECT * FROM cypher('bradb_graph', $$
-                MATCH (c:{label})
-                WHERE c.origin_project_id = {pid_lit} OR c.approval_source = {src}
-                DETACH DELETE c
-            $$) AS (result agtype)
-        """)
+    cur.execute(f"""
+        SELECT * FROM cypher('bradb_graph', $$
+            MATCH (p)-[e:HAS_SUBCIRCUIT]->()
+            WHERE p.origin_project_id = {pid_lit}
+            DELETE e
+        $$) AS (result agtype)
+    """)
     cur.execute(f"""
         SELECT * FROM cypher('bradb_graph', $$
             MATCH (n:BRANode {{project_id: {pid_lit}}})
@@ -2449,19 +2516,118 @@ def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = Fals
         $$) AS (result agtype)
     """)
 
-    # --- SQL層（子テーブルから順に）---
+    # --- SQL層: このプロジェクトに閉じた子テーブル（Circuit・プロジェクト行は残す）---
     for table in ("bradb_import_log", "bradb_bra_node_history", "bradb_project_literature",
                   "bradb_connections", "bradb_bra_nodes"):
         cur.execute(f"DELETE FROM {table} WHERE project_key = %s", (project_key,))
-    # v3.3: 定義元プロジェクトで削除する。approval_source は BIF正本にしか入らず、
-    # 通常BRAプロジェクトのLocalCircuitが削除対象から漏れていた（小野寺さん報告）。
+
+    # --- Circuit: シートから外れたもの・種別が変わったものを処理する ---
     cur.execute("""
-        DELETE FROM bradb_local_circuits
+        SELECT circuit_id, circuit_kind FROM bradb_local_circuits
         WHERE origin_project_key = %s OR approval_source = %s
     """, (project_key, pid))
-    logger.info(f"Circuit削除: {cur.rowcount}件")
-    cur.execute("DELETE FROM bradb_projects WHERE project_key = %s", (project_key,))
+    old_kind = {r["circuit_id"]: r["circuit_kind"] for r in cur.fetchall()}
+    new_kind = {lc.circuit_id: lc.circuit_kind for lc in bundle.local_circuits}
+    dropped = sorted(set(old_kind) - set(new_kind))
+    # AGEのラベル（BIFCircuit / LocalCircuit）は書き換えられないため、種別が変わった
+    # Circuitは頂点を作り直す（参照側のエッジは外れるので警告する）。通常は起きない。
+    relabeled = sorted(c for c in old_kind
+                       if c in new_kind and old_kind[c] != new_kind[c])
+
+    # シート上にあるが他プロジェクトが定義済みのCircuit（書き換えない。新規に数えない）
+    cur.execute("""
+        SELECT circuit_id FROM bradb_local_circuits
+        WHERE circuit_id = ANY(%s)
+          AND origin_project_key IS NOT NULL AND origin_project_key <> %s
+    """, (list(new_kind), project_key))
+    foreign_now = {r["circuit_id"] for r in cur.fetchall()}
+
+    refs = _circuit_references(cur, dropped + relabeled)
+    unreferenced = [c for c in dropped if not refs.get(c)]
+    retained = [c for c in dropped if refs.get(c)]
+
+    if unreferenced:
+        cur.execute("DELETE FROM bradb_local_circuits WHERE circuit_id = ANY(%s)",
+                    (unreferenced,))
+        _detach_delete_circuits(cur, unreferenced)
+    if retained:
+        cur.execute("""
+            UPDATE bradb_local_circuits
+            SET origin_project_key = NULL, approval_status = 'unverified',
+                approval_source = NULL, verified_at = NULL, updated_at = NOW()
+            WHERE circuit_id = ANY(%s)
+        """, (retained,))
+        ids_lit = ", ".join(_cypher_value(c) for c in retained)
+        cur.execute(f"""
+            SELECT * FROM cypher('bradb_graph', $$
+                MATCH (c) WHERE c.circuit_id IN [{ids_lit}]
+                SET c.origin_project_id = NULL, c.approval_source = NULL,
+                    c.approval_status = 'unverified'
+                RETURN c
+            $$) AS (c agtype)
+        """)
+    if relabeled:
+        _detach_delete_circuits(cur, relabeled)
+
+    logger.info(
+        f"Circuitは更新で入れ替えます（参照を保つため削除しない）: "
+        f"継続 {len(set(old_kind) & set(new_kind))}件 / "
+        f"新規 {len(set(new_kind) - set(old_kind) - foreign_now)}件"
+        + (f" / シートから外れて削除 {len(unreferenced)}件" if unreferenced else "")
+        + (f" / シートから外れたが参照ありのため保持 {len(retained)}件" if retained else "")
+    )
+    if retained:
+        logger.warning(
+            f"シートから外れたCircuitのうち{len(retained)}件は他プロジェクトが参照しているため、"
+            "定義元と承認を外して残しました（approval_status=unverified）。"
+            "参照側のプロジェクトでIDを付け替えてください: "
+            + _format_refs(retained, refs)
+        )
+    if relabeled:
+        lost = [c for c in relabeled if refs.get(c)]
+        logger.warning(
+            f"Circuit種別（bif/local）が変わったため{len(relabeled)}件の頂点を作り直します"
+            + (f"。参照側のエッジが外れるため再取り込みが必要です: {_format_refs(lost, refs)}"
+               if lost else "")
+        )
     logger.info(f"既存データの削除完了: project_id={pid}")
+
+
+def _circuit_references(cur, circuit_ids: list) -> dict:
+    """（v3.16）各Circuitに接続する残りのエッジから、参照しているプロジェクトを返す。
+
+    自プロジェクトのエッジは呼び出し前に外してあるため、残っているのは
+    他プロジェクトからの参照（PROJECTS / HAS_SUBCIRCUIT / FRGのエッジ）である。
+    """
+    refs: dict = {}
+    if not circuit_ids:
+        return refs
+    ids_lit = ", ".join(_cypher_value(c) for c in circuit_ids)
+    for pattern in ("(c)<-[e]-(x)", "(c)-[e]->(x)"):
+        cur.execute(f"""
+            SELECT * FROM cypher('bradb_graph', $$
+                MATCH {pattern} WHERE c.circuit_id IN [{ids_lit}]
+                RETURN c.circuit_id, coalesce(e.project_id, x.origin_project_id, x.project_id)
+            $$) AS (cid agtype, ref agtype)
+        """)
+        for r in cur.fetchall():
+            refs.setdefault(_agtype_str(r["cid"]), set()).add(_agtype_str(r["ref"]) or "不明")
+    return refs
+
+
+def _detach_delete_circuits(cur, circuit_ids: list) -> None:
+    ids_lit = ", ".join(_cypher_value(c) for c in circuit_ids)
+    cur.execute(f"""
+        SELECT * FROM cypher('bradb_graph', $$
+            MATCH (c) WHERE c.circuit_id IN [{ids_lit}]
+            DETACH DELETE c
+        $$) AS (result agtype)
+    """)
+
+
+def _format_refs(circuit_ids: list, refs: dict, limit: int = 5) -> str:
+    items = [f"{c}（参照元: {', '.join(sorted(refs.get(c, ())))}）" for c in circuit_ids[:limit]]
+    return ", ".join(items) + (" …" if len(circuit_ids) > limit else "")
 
 
 def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> bool:
@@ -2730,7 +2896,8 @@ BIFの正本は project_kind=bif のプロジェクトとしてBRA-DBに取り�
     parser.add_argument("--project_kind",    default="bra", choices=["bra", "bif"],
                         help="プロジェクト種別。bif はBIFのみを登録するプロジェクト")
     parser.add_argument("--replace",         action="store_true",
-                        help="同じproject_idの既存データを削除してから入れ直す（BIF正本の差し替え）")
+                        help="同じproject_idのデータを入れ替える。Connection・FRGは入れ直し、"
+                             "Circuitは更新する（他プロジェクトからの参照を保つ）")
     parser.add_argument("--allow_shrink",    action="store_true",
                         help="--replace 時、投入データが既存より少なくても続行する")
     parser.add_argument("--id_format",       default="none", choices=["none", "layer_first"],
