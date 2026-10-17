@@ -10,3 +10,4 @@ test_logs
 __pycache__
 under_construction
 *.log
+compare

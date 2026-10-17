@@ -13,6 +13,14 @@ import psycopg2
 from psycopg2 import sql
 
 
+EXCLUDED_TABLES = {
+    ("ag_catalog", "ag_graph"),
+    ("ag_catalog", "ag_label"),
+    ("bradb_graph", "_ag_label_edge"),
+    ("bradb_graph", "_ag_label_vertex"),
+}
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Compare all table columns, including IDs, timestamps and AGE data."
@@ -26,9 +34,13 @@ def parse_args(argv=None):
                         help="Prefer BRA_DB_PASSWORD or .pgpass")
     parser.add_argument("--schema", action="append",
                         help="Compare only this schema; repeat to select more than one")
-    parser.add_argument("--out", type=Path, required=True,
-                        help="New output directory (existing directories are not overwritten)")
-    return parser.parse_args(argv)
+    parser.add_argument("--out", type=Path,
+                        help="New output directory (default: compare/report_YYYYMMDD.HHMMSS "
+                             "in local time; existing directories are not overwritten)")
+    args = parser.parse_args(argv)
+    if args.out is None:
+        args.out = Path("compare") / datetime.now().strftime("report_%Y%m%d.%H%M%S")
+    return args
 
 
 def prepare_connection(connection):
@@ -62,7 +74,7 @@ def discover_tables(connection, schemas=None):
             """,
             (schemas, schemas),
         )
-        return set(cursor.fetchall())
+        return set(cursor.fetchall()) - EXCLUDED_TABLES
 
 
 def read_table(connection, table):
@@ -231,6 +243,8 @@ def row_counts(result):
 
 
 def markdown_cell(value):
+    if value is None:
+        return "null"
     return str(value).replace("\\", "\\\\").replace("|", "\\|").replace("\n", "<br>")
 
 
@@ -248,6 +262,22 @@ def write_report(output, report):
         "- Full differences: [report.json](./report.json)",
         "- All values are PostgreSQL text representations; JSON null means SQL NULL.",
         "- No ID/timestamp/log exclusions. Each physical table is read with ONLY.",
+        "",
+        "## 表の見方",
+        "",
+        "- **Schema / Table**: 比較したテーブルのスキーマ名とテーブル名です。",
+        "- **Status**: `equal` はデータと定義が一致、`different` はデータまたは定義に差分ありです。"
+        " `table_added` / `table_removed` はテーブル自体が片方のDBにだけ存在することを示します。",
+        "- **Before rows / After rows**: 比較前後の行数です。テーブルが存在しない側は `null` です。",
+        "- **Removed / Added**: Beforeにだけある行数 / Afterにだけある行数です。",
+        "- **Changed**: 主キーが共通する比較で、値が変わった行の数です。変更列や前後の値は"
+        " `report.json` の `changed[].columns` に記録されています。",
+        "- **Definition**: 列名・型・NOT NULL・主キーの定義が前後で異なる場合は `True` です。",
+        "- 主キーが両DBで共通するテーブルは主キーで行を対応付けます。共通の主キーがない場合は"
+        "行全体を比較するため、変更行は `Changed` ではなく `Removed` と `Added` に数えられます。"
+        "重複行がある場合はその件数も反映されます。",
+        "- `different` は差分の存在を示すだけで、インポート不具合を自動判定するものではありません。"
+        "詳細な行・列の差分は `report.json` を確認してください。",
         "",
         "| Schema | Table | Status | Before rows | After rows | Removed | Added | Changed | Definition |",
         "|---|---|---|---:|---:|---:|---:|---:|---|",

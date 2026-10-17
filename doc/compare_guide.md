@@ -9,14 +9,20 @@
 .venv_bra_db/bin/python compare_bra_db.py \
   --before-db bra_db_v4_6_backup \
   --after-db bra_db_v4_6 \
-  --user your_db_user \
-  --out /tmp/bra_db_compare_20261017
+  --user your_db_user
 ```
 
+- `--out` を省略すると、実行開始時のローカル日時を使い、カレントディレクトリからの相対パス
+  `compare/report_yyyymmdd.HHMMSS`（例: `compare/report_20261017.211641`）へ出力します。
+  `--out /tmp/bra_db_compare_20261017` のように出力先を明示することもできます。
+  `bash compare.sh` も同じ既定値を使い、`bash compare.sh --out 出力先` で変更できます。
+  同じ秒の再実行などで出力先が既に存在する場合は、上書きせずエラーにします。
 - 既定では、`pg_*` と `information_schema` を除く全スキーマの通常・パーティション
   テーブルを自動検出します。`public`、AGEの `bradb_graph`、`ag_catalog` も含みます。
   `--schema public --schema bradb_graph` のように対象を限定することもできます。
   指定スキーマに両DBともテーブルがない場合はエラーにします。
+- `ag_catalog.ag_graph`、`ag_catalog.ag_label`、`bradb_graph._ag_label_edge`、
+  `bradb_graph._ag_label_vertex` は比較対象から除外します。
 - 主キーが共通のテーブルは、主キーで行を突合し、追加・削除と変更列の前後値を報告します。
   主キーがない／異なる場合は、行全体を比較し、重複行の件数差も報告します。
   主キー自体の変更は削除＋追加になります。片側だけのテーブルや列名・型・NOT NULL・

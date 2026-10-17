@@ -1,6 +1,7 @@
 """DB-free tests: python -m unittest discover -s test_scripts -p test_compare_bra_db.py"""
 
 import contextlib
+from datetime import datetime
 import io
 import json
 from pathlib import Path
@@ -129,9 +130,22 @@ class DatabaseAccessTests(unittest.TestCase):
     def test_discovery_includes_age_and_excludes_system_schemas(self):
         connection = MagicMock()
         cursor = connection.cursor.return_value.__enter__.return_value
-        cursor.fetchall.return_value = [("bradb_graph", "PROJECTS"), ("ag_catalog", "ag_graph")]
+        cursor.fetchall.return_value = [
+            ("bradb_graph", "PROJECTS"),
+            ("ag_catalog", "ag_graph"),
+            ("ag_catalog", "ag_label"),
+            ("ag_catalog", "_ag_label_edge"),
+            ("ag_catalog", "_ag_label_vertex"),
+            ("bradb_graph", "_ag_label_edge"),
+            ("bradb_graph", "_ag_label_vertex"),
+            ("ag_catalog", "_ag_label_vertex"),
+        ]
         self.assertEqual(
-            {("bradb_graph", "PROJECTS"), ("ag_catalog", "ag_graph")},
+            {
+                ("bradb_graph", "PROJECTS"),
+                ("ag_catalog", "_ag_label_edge"),
+                ("ag_catalog", "_ag_label_vertex"),
+            },
             target.discover_tables(connection),
         )
         query, parameters = cursor.execute.call_args.args
@@ -176,6 +190,19 @@ class DatabaseAccessTests(unittest.TestCase):
 
 
 class CLITests(unittest.TestCase):
+    def test_default_output_uses_local_timestamp(self):
+        with patch.object(target, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 10, 17, 21, 16, 41)
+            args = target.parse_args(["--before-db", "clone", "--after-db", "imported"])
+        self.assertEqual(Path("compare/report_20261017.211641"), args.out)
+        clock.now.assert_called_once_with()
+
+    def test_explicit_output_is_preserved(self):
+        args = target.parse_args([
+            "--before-db", "clone", "--after-db", "imported", "--out", "custom/report",
+        ])
+        self.assertEqual(Path("custom/report"), args.out)
+
     def run_main(self, output, results=None, error=None):
         connections = [MagicMock(), MagicMock()]
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -185,10 +212,28 @@ class CLITests(unittest.TestCase):
                 patch.object(target, "compare_databases",
                              return_value=results, side_effect=error), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = target.main([
-                "--before-db", "clone", "--after-db", "imported", "--out", str(output),
-            ])
+            argv = ["--before-db", "clone", "--after-db", "imported"]
+            if output is not None:
+                argv.extend(["--out", str(output)])
+            code = target.main(argv)
         return code, connections, stdout.getvalue(), stderr.getvalue()
+
+    def test_omitted_output_writes_timestamped_report(self):
+        result = target.compare_table(("public", "example"), snapshot(), snapshot())
+        write_report = target.write_report
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(target, "datetime") as clock, \
+                    patch.object(target, "write_report", side_effect=lambda output, report: (
+                        write_report(Path(directory) / output, report)
+                    )) as writer:
+                clock.now.return_value = datetime(2026, 10, 17, 21, 16, 41)
+                code, _, stdout, _ = self.run_main(None, [result])
+            output = Path("compare/report_20261017.211641")
+            self.assertEqual(output, writer.call_args.args[0])
+            self.assertTrue((Path(directory) / output / "report.md").is_file())
+            self.assertTrue((Path(directory) / output / "report.json").is_file())
+        self.assertEqual(0, code)
+        self.assertIn(f"report: {output}/report.md", stdout)
 
     def test_persists_full_diff_and_returns_one(self):
         result = target.compare_table(
@@ -205,6 +250,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(1, report["different_tables"])
         self.assertEqual("before", report["tables"][0]["changed"][0]["columns"]["value"]["before"])
         self.assertIn("| public | example | different | 1 | 1 | 0 | 0 | 1 |", markdown)
+        self.assertIn("## 表の見方", markdown)
         self.assertIn("Different tables: 1/1", stdout)
         for connection in connections:
             connection.close.assert_called_once()
