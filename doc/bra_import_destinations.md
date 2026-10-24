@@ -1,7 +1,7 @@
 # BRAシートのSQLインポート先一覧
 
-対象: `import_bra_project.py` v3.13 / BRA-DB DDL v4.6
-更新日: 2026-10-03
+対象: `import_bra_project.py` v3.16 / BRA-DB DDL v4.6
+更新日: 2026-10-24
 
 ## 1. 全体像
 
@@ -22,6 +22,13 @@ Projectシートが存在しない場合は警告を出して読み取り範囲�
 ヘッダー名から特定する（ヘッダーがない場合のみ固定列位置へフォールバック）。
 データシートの解釈対象外列は本体テーブルの `extra` JSONB に保持する。ただし、列解決済みでも
 書き込み先がない列は `extra` に入らず、保存されない場合がある（各節参照）。
+
+`--replace` を指定すると既存プロジェクトのデータを入れ直す。プロジェクト行は削除せず、
+`project_key` を維持して更新し、`version` を加算する。Connection、FRG、プロジェクトと文献の対応、
+履歴・ログなどプロジェクトに属するデータは入れ直すが、共有Circuitや共有文献は削除しない。
+既存のレビューコメントがある場合は中止する。また、CircuitまたはConnectionの件数が既存より
+少ない場合は部分データの誤投入を防ぐため中止し、意図した縮小の場合に限り
+`--allow_shrink` で続行できる。
 
 ### 入力項目の判定記号
 
@@ -128,9 +135,15 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 
 Circuitsシートは `Source of ID` で投入対象を絞らず、Circuit IDがある全行を読み込む。読み込み後の分類は次のとおり。
 
-- `project_kind=bif`: 全Circuitを `circuit_kind=bif`, `approval_status=approved` とし、BIF正本として登録する。
-- `project_kind=bra`: BRA-DB内の承認済みBIF正本とCircuit IDを照合する。一致すれば既存正本を参照し、不一致ならlocal Circuitとして登録する。
+- `project_kind=bif`: 全Circuitを `circuit_kind=bif`, `approval_status=approved` とし、BIF正本として登録する。Connectionも承認済みとして登録する。
+- `project_kind=bra`: BRA-DB内の承認済みBIF正本とCircuit IDを照合する。一致すれば既存正本を参照し、不一致ならlocal Circuitとして登録する。照合は `Source of ID` ではなくCircuit IDで行う。
 - `Source of ID` は分類条件ではなく、SQLへ保存する出所メタ情報である。
+
+CircuitはDB全体で共有される語彙である。既に他プロジェクトが定義元となっているCircuit IDは
+SQL側で更新せず警告してスキップし、グラフ側でも同様に書き換えない。現在のプロジェクトが
+定義元であるCircuit（または定義元が未設定のCircuit）は取り込み値で更新する。
+シートから削除されたCircuitは、他プロジェクトから参照されていなければ削除し、参照が残る場合は
+定義元と承認を解除して `unverified` として保持する。
 
 ### SQL層: `bradb_local_circuits`
 
@@ -163,6 +176,8 @@ Circuitsシートは `Source of ID` で投入対象を絞らず、Circuit IDが�
 
 `Super Class` は列を解決してデータクラスへ読み込むが、SQLの書き込み対象に含まれず、
 `extra` からも除外されるため現行実装では保存されない。シート上の `Project ID` も同様に保存されない。
+`--id_format layer_first` を指定した場合はCircuit IDを最初の `.` で分割して
+`layer` と `region` を導出する。既定の `none` ではCircuit ID全体を `region` とし、`layer` はNULL。
 
 ## 5. Connectionsシート
 
@@ -217,6 +232,8 @@ Sender/Receiver両方がある行だけを取り込む。列位置は原則と�
 | `extra` | 解釈対象外列 | JSONB。 |
 
 `connection_key` はDBで採番される。
+通常のBRAプロジェクトでは `approval_status=unverified`、BIFプロジェクトでは `approved` とし、
+BIFの場合は `approval_source` にプロジェクトID、`verified_at` にインポート時刻を設定する。
 
 ## 6. FRGシート
 
@@ -292,5 +309,5 @@ Sender/Receiver両方がある行だけを取り込む。列位置は原則と�
 
 `records_inserted` は全レコードの合計ではなく、FRGノード件数。
 したがって `project_kind=bif` ではCircuitやConnectionを投入していても `0` になる。
-なお、現行コードは `notes` にインポーター版を `v3.3` と記録しているが、実ファイルの版は `v3.13`。
+なお、現行コードは `notes` にインポーター版を `v3.3` と記録するが、実ファイルの版は `v3.16`。
 ログの版数文字列は現行コード上の不整合である。

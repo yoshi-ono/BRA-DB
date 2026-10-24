@@ -1,7 +1,7 @@
 # BRAシートのApache AGEインポート先一覧
 
-対象: `import_bra_project.py` v3.13 / BRA-DB DDL v4.6
-更新日: 2026-10-03
+対象: `import_bra_project.py` v3.16 / BRA-DB DDL v4.6
+更新日: 2026-10-24
 
 SQL層のテーブル・カラムへの対応は
 [BRAシートのSQLインポート先一覧](./bra_import_destinations.md)を参照。
@@ -17,6 +17,9 @@ SQL層のテーブル・カラムへの対応は
 | FRG | `BRANode`、参照先の `BIFCircuit` / `LocalCircuit` | `SUBNODE`, `PROJECTS_TO`, `MAPS_TO_BIF`, `MAPS_TO_LOCAL` |
 
 SQLとグラフ層への書き込み、履歴・ログ登録および整合性チェックは1トランザクションで行われる。
+Circuits、Connectionsから参照するCircuitは取り込み中のシートだけでなく、グラフDB上の全Circuitから
+解決する。参照先が見つからない場合は該当エッジを作成せず、参照欠落として警告に集約する。
+参照先があるのにエッジ作成に失敗した場合は整合性エラーとなり、トランザクションをロールバックする。
 
 ## 2. Circuitsシート
 
@@ -36,13 +39,20 @@ SQLとグラフ層への書き込み、履歴・ログ登録および整合性�
 | `transmitter` | `Transmitter` |
 | `approval_status` | 分類結果 |
 | `approval_source` | 分類結果 |
+| `origin_project_id` | Circuitを定義したプロジェクトID |
 
 `graph_order`, `modulation_type`, `sub_circuit_ids`, `contributor`, `verified_at`, `size`,
 `output_semantics_0`, `physiological_data`, `comments`, `extra`, `source_row_no` はSQL層に保存されるが、
 グラフプロパティには保存されない。
 
+承認済みBIFを参照するBRAプロジェクトでは、既存の `BIFCircuit` を `circuit_id` で照合する。
+参照先頂点がまだ無い場合に作る参照専用頂点には `circuit_id` のみを設定し、既存頂点のプロパティは更新しない。
+Circuitsシート由来のLocalCircuit、およびBIFプロジェクト自身が定義するCircuitには、上表のプロパティを設定する。
+
 `Sub-Circuits` の各Circuit IDは、親Circuitから子Circuitへの `HAS_SUBCIRCUIT` エッジにもなる。
 エッジの `order` はシート上の列挙順（1始まり）。参照先頂点が見つからない場合、エッジは作成されず警告される。
+Circuitの定義元が別プロジェクトの場合、そのCircuit自体は更新せず、そのCircuitからの
+`HAS_SUBCIRCUIT` もこのプロジェクトからは作成しない。
 
 BRAプロジェクトでは `circuit_id` をBRA-DB内の承認済みBIF（`circuit_kind='bif'` かつ
 `approval_status='approved'`）と照合する。一致Circuitは既存のBIF正本を参照し、
@@ -95,3 +105,15 @@ BRANodeは構造探索用の頂点であり、属性の正はSQLの `bradb_bra_n
 `Circuit ID` は `U.`（Uniform）ノードでのみ受理される。その他のロールに指定された場合は警告を出し、エッジを作成しない。
 FRGの `Projected Circuits` は列挙値ごとに `PROJECTS_TO` を作成し、終端はCircuit IDで照合する。
 `project_kind=bif` ではFRGシートを読み込まない。
+
+## 5. `--replace` 時のグラフ更新
+
+`--replace` では、このプロジェクトが作成した `PROJECTS` エッジ、Circuitの定義元から判定した
+`HAS_SUBCIRCUIT` エッジ、およびプロジェクトの `BRANode` を削除してから作り直す。
+Circuit頂点そのものは共有語彙として残し、現在のプロジェクトが定義元のCircuitのみを更新する。
+他プロジェクトが定義元のCircuitは頂点・プロパティとも変更しない。
+
+シートから外れたCircuitは、他プロジェクトからの参照が無ければ頂点を削除する。参照が残る場合は
+頂点を残したまま定義元・承認を解除し、`approval_status=unverified` として警告する。
+Circuitの種別が `bif` / `local` 間で変わる場合は、グラフのラベルを変更できないため頂点を作り直す。
+この場合、参照側のエッジも外れるため、対象があれば警告する。
