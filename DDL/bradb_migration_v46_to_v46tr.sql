@@ -1,12 +1,11 @@
 -- =============================================================================
 -- BRA-DB migration v4.6 -> v4.6tr
 -- Record OLD BRANode rows on UPDATE and DELETE.
+-- An existing changed_columns column and its data from an earlier draft are retained.
 -- =============================================================================
 
 ALTER TABLE public.bradb_bra_node_history
     ADD COLUMN IF NOT EXISTS node_snapshot JSONB;
-ALTER TABLE public.bradb_bra_node_history
-    ADD COLUMN IF NOT EXISTS changed_columns TEXT[];
 
 ALTER TABLE public.bradb_bra_node_history
     DROP CONSTRAINT IF EXISTS bradb_bra_node_history_project_key_fkey;
@@ -19,8 +18,8 @@ ALTER TABLE public.bradb_bra_node_history
 
 COMMENT ON COLUMN public.bradb_bra_node_history.node_snapshot IS
     'UPDATE/DELETE時点のbradb_bra_nodes全列スナップショット。既存履歴ではNULL';
-COMMENT ON COLUMN public.bradb_bra_node_history.changed_columns IS
-    'UPDATEで値が変わった列名。current_versionとupdated_atは除外。DELETEではNULL';
+COMMENT ON COLUMN public.bradb_bra_node_history.change_note IS
+    '変更メモ。UPDATEでは変更列名を changed_columns: の後にJSON配列で追記。current_versionとupdated_atは除外し、変更なしは[]。DELETEでは追記しない';
 
 CREATE OR REPLACE FUNCTION public.bradb_bra_nodes_bump_version()
 RETURNS trigger
@@ -62,21 +61,22 @@ BEGIN
         FROM jsonb_each(to_jsonb(OLD) - ARRAY['current_version', 'updated_at']) AS old_column(key, value)
         JOIN jsonb_each(to_jsonb(NEW) - ARRAY['current_version', 'updated_at']) AS new_column USING (key)
         WHERE old_column.value IS DISTINCT FROM new_column.value;
-    ELSE
-        v_changed_columns := NULL;
+        v_change_note := concat_ws(
+            E'\n', v_change_note, 'changed_columns: ' || to_jsonb(v_changed_columns)::text
+        );
     END IF;
 
     INSERT INTO public.bradb_bra_node_history (
         node_id, project_key, version,
         node_role, capability, requirements, output_semantics, interface,
         implementation, region_category, change_type, changed_by, change_note,
-        mechanism, node_snapshot, changed_columns
+        mechanism, node_snapshot
     ) VALUES (
         OLD.node_id, OLD.project_key, OLD.current_version,
         OLD.node_role, OLD.capability, OLD.requirements, OLD.output_semantics,
         OLD.interface, OLD.implementation, OLD.region_category,
         v_change_type, v_changed_by, v_change_note,
-        OLD.mechanism, to_jsonb(OLD), v_changed_columns
+        OLD.mechanism, to_jsonb(OLD)
     );
 
     RETURN OLD;
