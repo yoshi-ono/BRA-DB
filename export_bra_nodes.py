@@ -599,11 +599,11 @@ def count_age_nodes(cur, project_id: str) -> int:
     return cur.fetchone()["cnt"]
 
 
-def count_sql_history_nodes(cur, project_id: str) -> int:
+def count_sql_nodes(cur, project_id: str) -> int:
     cur.execute("""
-        SELECT COUNT(DISTINCT h.node_id) AS cnt
-        FROM bradb_bra_node_history h
-        JOIN bradb_projects p ON p.project_key = h.project_key
+        SELECT COUNT(DISTINCT n.node_id) AS cnt
+        FROM bradb_bra_nodes n
+        JOIN bradb_projects p ON p.project_key = n.project_key
         WHERE p.project_id = %s
     """, (project_id,))
     return cur.fetchone()["cnt"]
@@ -615,10 +615,10 @@ def count_sql_history_nodes(cur, project_id: str) -> int:
 
 def list_projects(cur) -> list:
     cur.execute("""
-        SELECT p.project_id, p.project_kind, p.roi_label, p.tlf_description,
-               COUNT(DISTINCT h.node_id) AS node_count
+           SELECT p.project_id, p.project_kind, p.roi_label, p.tlf_description,
+                COUNT(DISTINCT n.node_id) AS node_count
         FROM bradb_projects p
-        LEFT JOIN bradb_bra_node_history h ON h.project_key = p.project_key
+           LEFT JOIN bradb_bra_nodes n ON n.project_key = p.project_key
         GROUP BY p.project_id, p.project_kind, p.roi_label, p.tlf_description
         ORDER BY p.project_id
     """)
@@ -694,13 +694,14 @@ def build_completeness_report(cur, project_id, nodes, edges, bif, local,
 
     if scope in ("project", "all"):
         age_cnt = count_age_nodes(cur, project_id)
-        sql_cnt = count_sql_history_nodes(cur, project_id)
+        sql_cnt = count_sql_nodes(cur, project_id)
         report["node_count_age"] = age_cnt
+        report["node_count_sql"] = sql_cnt
         report["node_count_sql_history"] = sql_cnt
         report["node_count_match"] = (age_cnt == sql_cnt == len(nodes))
         if not report["node_count_match"]:
             report["warnings"].append(
-                f"ノード件数が不一致: AGE={age_cnt}, 出力={len(nodes)}, SQL履歴={sql_cnt}。")
+                f"ノード件数が不一致: AGE={age_cnt}, 出力={len(nodes)}, SQL={sql_cnt}。")
         # v0.4: BIFのみプロジェクトはFRGを持たないため、BRANode 0件が正常。
         if project_kind == "bif":
             if len(nodes) == 0:
@@ -719,6 +720,7 @@ def build_completeness_report(cur, project_id, nodes, edges, bif, local,
                 "（import v3.2 より前に取り込まれた可能性）。--replace での再取り込みで解消します。")
     else:  # subtree
         report["node_count_age"] = None
+        report["node_count_sql"] = None
         report["node_count_sql_history"] = None
         report["node_count_match"] = None
         report["warnings"].append(
@@ -754,9 +756,9 @@ def print_report(report: dict) -> None:
         logger.info("原本行: %s", ", ".join(
             f"{k}={v}行" for k, v in report["source_row_counts"].items()))
     if report["scope"] in ("project", "all"):
-        logger.info("BRANode 件数  AGE=%s / 出力=%s / SQL履歴=%s → 一致: %s",
+        logger.info("BRANode 件数  AGE=%s / 出力=%s / SQL=%s → 一致: %s",
                     report["node_count_age"], report["node_count_exported"],
-                    report["node_count_sql_history"], report["node_count_match"])
+                    report["node_count_sql"], report["node_count_match"])
     else:
         logger.info("BRANode 件数（subtree出力）=%s", report["node_count_exported"])
     logger.info("エッジ件数: %s", report["edge_counts"])

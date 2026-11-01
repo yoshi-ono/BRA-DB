@@ -366,6 +366,10 @@ class TestImportProjectSwitchBehavior(ImportProjectTestCase):
             target.import_project(args, {})
 
         cursor.execute.assert_any_call('SET search_path = ag_catalog, "$user", public')
+        self.assertTrue(any(
+            "set_config('bradb.changed_by', %s, true)" in call.args[0]
+            for call in cursor.execute.call_args_list
+        ))
         mocks["validate"].assert_called_once_with(bundle)
         mocks["write_sql"].assert_called_once_with(cursor, bundle)
         mocks["write_age"].assert_called_once_with(cursor, bundle)
@@ -377,6 +381,18 @@ class TestImportProjectSwitchBehavior(ImportProjectTestCase):
             cursor, "TEST_PROJECT", bundle
         )
         connection.close.assert_called_once_with()
+
+
+class TestIntegrityNodeCountSource(unittest.TestCase):
+    def test_integrity_count_uses_current_nodes(self):
+        cursor = MagicMock()
+        cursor.fetchone.side_effect = [{"cnt": 2}, {"cnt": 2}]
+
+        self.assertTrue(target.check_integrity(cursor, "TEST_PROJECT"))
+
+        sql = cursor.execute.call_args_list[1].args[0]
+        self.assertIn("FROM bradb_bra_nodes n", sql)
+        self.assertNotIn("bradb_bra_node_history", sql)
 
 
 class TestReplaceSafety(ImportProjectTestCase):

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from datetime import datetime
 
 import psycopg2
@@ -165,6 +166,146 @@ def preflight(args):
         )
 
     return python_path
+
+
+def verify_history_triggers(args):
+    """v4.7履歴トリガーをSAVEPOINT内で検証し、DBを変更せず終了する。"""
+    suffix = uuid.uuid4().hex[:12]
+    update_project_id = f"HISTORY_UPDATE_{suffix}"
+    delete_project_id = f"HISTORY_DELETE_{suffix}"
+    try:
+        with psycopg2.connect(**db_config(args)) as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute("SAVEPOINT verify_node_history_triggers")
+                try:
+                    cursor.execute(
+                        """
+                        INSERT INTO bradb_projects (
+                            project_id, roi_circuit_id, contributor, project_kind
+                        ) VALUES (%s, %s, %s, 'bif')
+                        RETURNING project_key
+                        """,
+                        (update_project_id, "HISTORY_TEST_ROI", "History Test"),
+                    )
+                    update_project_key = cursor.fetchone()["project_key"]
+                    cursor.execute(
+                        """
+                        INSERT INTO bradb_bra_nodes (
+                            project_key, node_id, node_role, capability, comments
+                        ) VALUES (%s, %s, 'Capability', 'before', 'old comments')
+                        """,
+                        (update_project_key, "C.HISTORY_UPDATE"),
+                    )
+                    cursor.execute(
+                        """
+                        INSERT INTO bradb_bra_node_history (
+                            node_id, project_key, version, node_role, capability,
+                            change_type, changed_by, change_note
+                        ) VALUES (%s, %s, 1, 'Capability', 'before', 'import', %s, 'initial')
+                        """,
+                        ("C.HISTORY_UPDATE", update_project_key, "History Test"),
+                    )
+                    cursor.execute(
+                        """
+                        SELECT set_config('bradb.changed_by', 'History Test Editor', true),
+                               set_config('bradb.change_type', 'ai_revision', true),
+                               set_config('bradb.change_note', 'trigger test', true)
+                        """
+                    )
+                    cursor.execute(
+                        """
+                        UPDATE bradb_bra_nodes
+                        SET capability = 'after', comments = 'new comments'
+                        WHERE project_key = %s AND node_id = %s
+                        RETURNING current_version
+                        """,
+                        (update_project_key, "C.HISTORY_UPDATE"),
+                    )
+                    if cursor.fetchone()["current_version"] != 2:
+                        raise IntegrationFailure("UPDATE時にcurrent_versionが1だけ増えません")
+                    cursor.execute(
+                        """
+                           SELECT version, capability, changed_by, change_type, change_note,
+                               node_snapshot, changed_columns
+                        FROM bradb_bra_node_history
+                        WHERE project_key = %s AND node_id = %s
+                          AND change_type = 'ai_revision'
+                        """,
+                        (update_project_key, "C.HISTORY_UPDATE"),
+                    )
+                    update_history = cursor.fetchone()
+                    snapshot = update_history["node_snapshot"]
+                    if (update_history["version"] != 1
+                            or update_history["capability"] != "before"
+                            or update_history["changed_by"] != "History Test Editor"
+                            or update_history["change_note"] != "trigger test"
+                            or set(update_history["changed_columns"]) != {"capability", "comments"}
+                            or snapshot["comments"] != "old comments"
+                            or snapshot["current_version"] != 1):
+                        raise IntegrationFailure("UPDATE履歴がOLD行を正しく保存していません")
+
+                    cursor.execute(
+                        "DELETE FROM bradb_bra_nodes WHERE project_key = %s AND node_id = %s",
+                        (update_project_key, "C.HISTORY_UPDATE"),
+                    )
+                    cursor.execute(
+                        """
+                           SELECT version, capability, change_type, node_snapshot,
+                               changed_columns
+                        FROM bradb_bra_node_history
+                        WHERE project_key = %s AND node_id = %s AND change_type = 'delete'
+                        """,
+                        (update_project_key, "C.HISTORY_UPDATE"),
+                    )
+                    delete_history = cursor.fetchone()
+                    if (delete_history["version"] != 2
+                            or delete_history["capability"] != "after"
+                            or delete_history["changed_columns"] is not None
+                            or delete_history["node_snapshot"]["current_version"] != 2):
+                        raise IntegrationFailure("DELETE履歴がOLD行を正しく保存していません")
+
+                    cursor.execute(
+                        """
+                        INSERT INTO bradb_projects (
+                            project_id, roi_circuit_id, contributor, project_kind
+                        ) VALUES (%s, %s, %s, 'bif')
+                        RETURNING project_key
+                        """,
+                        (delete_project_id, "HISTORY_TEST_ROI", "History Test"),
+                    )
+                    delete_project_key = cursor.fetchone()["project_key"]
+                    cursor.execute(
+                        """
+                        INSERT INTO bradb_bra_nodes (
+                            project_key, node_id, node_role, capability
+                        ) VALUES (%s, %s, 'Capability', 'cascade snapshot')
+                        """,
+                        (delete_project_key, "C.HISTORY_CASCADE"),
+                    )
+                    cursor.execute(
+                        "DELETE FROM bradb_projects WHERE project_key = %s",
+                        (delete_project_key,),
+                    )
+                    cursor.execute(
+                        """
+                        SELECT project_key, node_snapshot
+                        FROM bradb_bra_node_history
+                        WHERE node_id = %s AND change_type = 'delete'
+                        """,
+                        ("C.HISTORY_CASCADE",),
+                    )
+                    cascade_history = cursor.fetchone()
+                    if (cascade_history["project_key"] != delete_project_key
+                            or cascade_history["node_snapshot"]["project_key"] != delete_project_key
+                            or cascade_history["node_snapshot"]["capability"] != "cascade snapshot"):
+                        raise IntegrationFailure("親削除後のカスケード履歴が保持されません")
+                finally:
+                    cursor.execute("ROLLBACK TO SAVEPOINT verify_node_history_triggers")
+                    cursor.execute("RELEASE SAVEPOINT verify_node_history_triggers")
+    except IntegrationFailure:
+        raise
+    except Exception as exc:
+        raise IntegrationFailure(f"ノード履歴トリガー検証に失敗しました: {exc}") from exc
 
 
 def create_shrink_fixture(destination):
@@ -922,6 +1063,7 @@ def main():
     args = parse_args()
     try:
         python_path = preflight(args)
+        verify_history_triggers(args)
     except IntegrationFailure as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

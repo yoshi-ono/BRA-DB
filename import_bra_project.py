@@ -1805,7 +1805,6 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 circuit_id       = EXCLUDED.circuit_id,
                 comments         = EXCLUDED.comments,
                 extra            = EXCLUDED.extra,
-                current_version  = bradb_bra_nodes.current_version + 1,
                 updated_at       = NOW()
         """, (
             project_key, nd.node_id, nd.source_row_no, nd.node_role,
@@ -2319,11 +2318,11 @@ def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> boo
     """)
     age_count = cur.fetchone()["cnt"]
 
-    # SQL層: 同じ project_id の最新バージョンノード件数（履歴テーブルから）
+    # SQL層: 現在存在するノード件数
     cur.execute("""
-        SELECT COUNT(DISTINCT h.node_id) AS cnt
-        FROM bradb_bra_node_history h
-        JOIN bradb_projects p ON p.project_key = h.project_key
+        SELECT COUNT(DISTINCT n.node_id) AS cnt
+        FROM bradb_bra_nodes n
+        JOIN bradb_projects p ON p.project_key = n.project_key
         WHERE p.project_id = %s
     """, (project_id,))
     sql_count = cur.fetchone()["cnt"]
@@ -2332,9 +2331,9 @@ def check_integrity(cur, project_id: str, bundle: "ProjectBundle" = None) -> boo
     if not ok:
         logger.error(
             f"整合性チェック失敗（BRANode）: project_id={project_id} "
-            f"(AGE={age_count}, SQL history={sql_count})"
+            f"(AGE={age_count}, SQL={sql_count})"
         )
-    logger.info(f"BRANode照合: AGE={age_count}, SQL history={sql_count}")
+    logger.info(f"BRANode照合: AGE={age_count}, SQL={sql_count}")
 
     if bundle is None:
         return ok
@@ -2490,6 +2489,11 @@ def import_project(args, db_config: dict) -> None:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 ## cur.execute("LOAD 'age'")
                 cur.execute("SET search_path = ag_catalog, \"$user\", public")
+                cur.execute("""
+                    SELECT set_config('bradb.changed_by', %s, true),
+                           set_config('bradb.change_type', 'import', true),
+                           set_config('bradb.change_note', 'Project import', true)
+                """, (bundle.project.contributor,))
                 if getattr(args, "replace", False):
                     replace_project_data(cur, bundle,
                                          allow_shrink=getattr(args, "allow_shrink", False))
