@@ -10,6 +10,7 @@
 
 import argparse
 import contextlib
+import csv
 import io
 from pathlib import Path
 import sys
@@ -409,6 +410,99 @@ class TestReplaceSafety(ImportProjectTestCase):
             call("DELETE FROM bradb_projects WHERE project_key = %s", (42,)),
             cursor.execute.call_args_list,
         )
+
+
+class TestDedicatedInputColumns(unittest.TestCase):
+    """v3.17: 専用列を持たなかった入力列を、extra ではなく専用列に読み込む。"""
+
+    @staticmethod
+    def write_csv(directory, name, rows):
+        path = Path(directory) / name
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            csv.writer(stream).writerows(rows)
+        return str(path)
+
+    def test_frg_columns_are_loaded_into_node_fields(self):
+        raw = (f"cap\n{target.CAPABILITY_MECHANISM_DELIMITER}\nmech\n"
+               f"{target.CODING_SCHEME_DELIMITER}\ncoding")
+        body = {
+            "Node ID": "R.root", "Subnodes": "C.b;\nC.a;", "Circuit ID": "",
+            "Projected Circuits": "c2;\nc1;", "Region Category": "", "Interface": "",
+            "Implementation": "", "Capability&Mechanism": raw,
+            "Implementation of Uniform Circuit": "uniform-implementation",
+            "Requirements Realization by Interface Review (LLM)": "llm",
+            "Requirements Realization by Interface": "interface-realization",
+            "Requirements": "req", "Output Semantics": "out", "Comments": "",
+        }
+        header = [f"pre{i}" for i in range(target.FRG_BODY_START)] + list(body)
+        row = [""] * target.FRG_BODY_START + list(body.values())
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_csv(directory, "frg.csv", [header, row])
+            nodes, edges, _ = target._load_frg_csv(path, "project")
+
+        node = nodes[0]
+        self.assertEqual(["C.b", "C.a"], node.subnodes)
+        self.assertEqual(["c2", "c1"], node.projected_circuits)
+        self.assertEqual(raw, node.capability_mechanism)
+        self.assertEqual(("cap", "mech"), (node.capability, node.mechanism))
+        self.assertEqual("uniform-implementation", node.implementation_of_uniform_circuit)
+        self.assertEqual("interface-realization", node.requirements_realization_by_interface)
+        self.assertEqual(
+            {"Requirements Realization by Interface Review (LLM)": "llm"}, node.extra)
+        self.assertEqual(
+            [("SUBNODE", "C.b", 1), ("SUBNODE", "C.a", 2),
+             ("PROJECTS_TO", "c2", None), ("PROJECTS_TO", "c1", None)],
+            [(e.edge_type, e.to_node_id, e.order) for e in edges],
+        )
+
+    def test_connection_project_id_is_loaded_into_dedicated_field(self):
+        header = [
+            "Sender Circuit ID (sCID)", "sCID relation", "Notation of sCID in Literature",
+            "Receiver Circuit ID (rCID)", "rCID relation", "Notation of rCID in Literature",
+            "Size", "Comments", "Reference ID", "Taxon", "Measurement method",
+            "Pointers on literature", "Pointers on figure", "In-depth literature",
+            "Contributor", "Project ID", "Status",
+        ]
+        row = ["s", "=", "", "r", "=", "", "", "", "", "", "", "", "", "",
+               "someone", "sheet-project", "done"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_csv(directory, "connections.csv", [header, row])
+            connections = target._load_connections_csv(path, "fallback")
+
+        self.assertEqual("sheet-project", connections[0].sheet_project_id)
+        self.assertEqual({"Status": "done"}, connections[0].extra)
+
+    def test_write_to_sql_stores_new_columns(self):
+        bundle = target.ProjectBundle(
+            project=target.ProjectData(
+                project_id="project", roi_circuit_id="roi", tlf_description=None,
+                contributor="someone"),
+            nodes=[target.BRANode(
+                node_id="R.root", project_id="project", node_role="Requirement",
+                subnodes=["C.b", "C.a"], projected_circuits=["c2"],
+                capability_mechanism="raw", implementation_of_uniform_circuit="impl",
+                requirements_realization_by_interface="realization")],
+            connections=[target.ConnectionData(
+                sender_circuit_id="s", receiver_circuit_id="r",
+                sheet_project_id="sheet-project")],
+        )
+        cursor = MagicMock()
+        cursor.fetchone.return_value = {
+            "project_key": 1, "version": 1, "was_inserted": True, "connection_key": 7,
+        }
+        target.write_to_sql(cursor, bundle)
+
+        statements = {
+            sql.split("INSERT INTO ")[1].split()[0]: params
+            for sql, params in (c.args for c in cursor.execute.call_args_list)
+            if "INSERT INTO" in sql
+        }
+        node_params = statements["bradb_bra_nodes"]
+        self.assertIn('["C.b", "C.a"]', node_params)
+        self.assertIn('["c2"]', node_params)
+        for value in ("raw", "impl", "realization"):
+            self.assertIn(value, node_params)
+        self.assertIn("sheet-project", statements["bradb_connections"])
 
 
 class TestFullCsvAuditHelpers(unittest.TestCase):

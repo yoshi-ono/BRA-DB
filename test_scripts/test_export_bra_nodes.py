@@ -319,6 +319,70 @@ class TestBraSheetInputExport(unittest.TestCase):
         export_edges.assert_called_once_with(cursor, "project")
         self.assertEqual([["R.root", "U.child;", "c1;"]], sheets["frg"]["rows"])
 
+    def test_frg_and_connection_values_are_exported_from_dedicated_columns(self):
+        delimiter = exporter.CAPABILITY_MECHANISM_DELIMITER
+        coding = "<<mechanism realized by grainest coding scheme>>"
+        raw = f"cap\n{delimiter}\nmech\n{coding}\ncoding"
+        frg_columns = [
+            "Node ID", "Subnodes", "Projected Circuits", "Capability&Mechanism",
+            "Implementation of Uniform Circuit", "Requirements Realization by Interface",
+        ]
+        cursor = MagicMock()
+        cursor.fetchone.return_value = {
+            "project_key": 42,
+            "sheet_headers": {
+                "connections": {
+                    "columns": ["Project ID"], "mapped": {"0": "project_id"},
+                },
+                "frg": {
+                    "columns": frg_columns,
+                    "mapped": {
+                        "0": "node_id", "1": "subnodes", "2": "projected",
+                        "3": "capability", "4": "implementation_of_uniform_circuit",
+                        "5": "requirements_realization_by_interface",
+                    },
+                },
+            },
+            "sheet_meta": None,
+        }
+        node = {
+            "subnodes": ["U.b", "U.a"], "projected_circuits": ["c2", "c1"],
+            "capability": "cap", "mechanism": "mech", "capability_mechanism": raw,
+            "implementation_of_uniform_circuit": "uniform-implementation",
+            "requirements_realization_by_interface": "interface-realization",
+            "extra": None,
+        }
+        cursor.fetchall.side_effect = [
+            [{"sheet_project_id": "connection-project", "extra": None}],
+            [
+                {"node_id": "R.saved", **node},
+                # エッジや分割値が編集された行は、保存済みの原文ではなく正から組み立てる
+                {"node_id": "R.edited", **node, "capability": "edited"},
+            ],
+        ]
+        edges = []
+        for node_id, extra_edge in (("R.saved", None), ("R.edited", "c3")):
+            edges += [
+                {"edge_type": "SUBNODE", "from": node_id, "to": "U.a", "prop": 1},
+                {"edge_type": "SUBNODE", "from": node_id, "to": "U.b", "prop": 2},
+                {"edge_type": "PROJECTS_TO", "from": node_id, "to": "c1", "prop": None},
+                {"edge_type": "PROJECTS_TO", "from": node_id, "to": "c2", "prop": None},
+            ]
+            if extra_edge:
+                edges.append({"edge_type": "PROJECTS_TO", "from": node_id,
+                              "to": extra_edge, "prop": None})
+
+        sheets = exporter.export_bra_sheets_data(cursor, "project", edges=edges)
+
+        self.assertEqual([["connection-project"]], sheets["connections"]["rows"])
+        self.assertEqual([
+            ["R.saved", "U.b;\nU.a;", "c2;\nc1;", raw,
+             "uniform-implementation", "interface-realization"],
+            ["R.edited", "U.b;\nU.a;", "c1;\nc2;\nc3;",
+             f"edited\n{delimiter}\nmech",
+             "uniform-implementation", "interface-realization"],
+        ], sheets["frg"]["rows"])
+
     def test_report_only_does_not_render_invalid_enumerated_values(self):
         cursor = MagicMock()
         cursor.fetchone.return_value = {

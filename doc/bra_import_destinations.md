@@ -1,7 +1,7 @@
 # BRAシートのSQLインポート先一覧
 
-対象: `import_bra_project.py` v3.16 / BRA-DB DDL v4.6
-更新日: 2026-10-24
+対象: `import_bra_project.py` v3.17 / BRA-DB DDL v4.7
+更新日: 2026-11-08
 
 ## 1. 全体像
 
@@ -33,10 +33,12 @@ Projectシートが存在しない場合は警告を出して読み取り範囲�
 
 DBに保存されていない値は復元できない。特にReferencesのContributorは元シート値ではなく
 取り込み時の指定値であり、ReferencesとCircuitsのProject ID、CircuitsのSuper Classは
-現行インポーターでは保存されない。FRGのSubnodesとProjected Circuitsは保存済みのAGEエッジから
-再構成するため、未作成のエッジやProjected Circuitsの元の順序は復元できない。
-Capability&Mechanismは保存済みのcapabilityとmechanismを結合するが、符号化スキーム部分は
-保存されないため含まれない。
+現行インポーターでは保存されない。FRGのSubnodesとProjected Circuitsは保存済みのAGEエッジを
+正とし、`bradb_bra_nodes` に保存したシート上の並びがエッジと同じ要素の場合はその順序で出力する。
+Capability&Mechanismは保存済みの原文（`capability_mechanism`）を分割した結果が `capability` /
+`mechanism` と一致する場合は原文（符号化スキーム部分を含む）を出力し、一致しない場合は両者を結合する。
+DDL v4.7より前に取り込んだデータは原文と並びを持たないため、再取り込みするまでは
+未作成のエッジ、Projected Circuitsの元の順序、符号化スキーム部分は復元できない。
 
 `--replace` を指定すると既存プロジェクトのデータを入れ直す。プロジェクト行は削除せず、
 `project_key` を維持して更新し、`version` を加算する。Connection、FRG、プロジェクトと文献の対応、
@@ -213,7 +215,7 @@ SQL側で更新せず警告してスキップし、グラフ側でも同様に�
 | `Pointers on figure` | ✓ | SQLに保存する。 |
 | `In-depth literature` | ✓ | SQLに保存する。 |
 | `Contributor` | ✓ | SQLに保存する。空ならCLIの`--contributor`を使う。 |
-| `Project ID` | △ | 意味解釈やプロジェクト照合には使わず、非空値を`bradb_connections.extra`に生値で保持する。 |
+| `Project ID` | ✓ | 意味解釈やプロジェクト照合には使わず、シート記載のまま`sheet_project_id`に保存する。 |
 
 Connectionsシートは属性をSQL層の `bradb_connections` に保存する。
 Sender/Receiver両方がある行だけを取り込む。列位置は原則としてヘッダー名から解決し、
@@ -244,6 +246,7 @@ Sender/Receiver両方がある行だけを取り込む。列位置は原則と�
 | `approval_source` | 分類結果 | BIF正本では自身の `project_id`。 |
 | `verified_at` | インポート時刻 | BIF正本で設定。 |
 | `contributor` | `Contributor`、空なら `--contributor` |  |
+| `sheet_project_id` | `Project ID` | シート記載のまま。所属プロジェクトは `project_key`。 |
 | `extra` | 解釈対象外列 | JSONB。 |
 
 `connection_key` はDBで採番される。
@@ -255,12 +258,12 @@ BIFの場合は `approval_source` にプロジェクトID、`verified_at` にイ
 | 入力項目 | 判定 | 実際の扱い |
 |---|---|---|
 | `Node ID` | ✓ | SQLに保存し、接頭辞からノード種別を決める。 |
-| `Subnodes` | ✓ | 元の列値自体はSQL/`extra`には保存しない。 |
+| `Subnodes` | ✓ | シート上の順序で`subnodes`に保存し、`SUBNODE`エッジも作成する。 |
 | `Circuit ID` | ✓ | `bradb_bra_nodes.circuit_id`に保存する。 |
-| `Projected Circuits` | ✓ | 元の列値自体はSQL/`extra`には保存しない。 |
-| `Capability&Mechanism` | ✓ | 分割して`capability`と`mechanism`に保存する。履歴テーブルには`mechanism`を保存しない。 |
-| `Implementation of Uniform Circuit` | △ | この列は意味解釈せず、`extra`に生値で保持する。`implementation`カラムは別列`Implementation`から取得する。 |
-| `Requirements Realization by Interface` | △ | 意味解釈せず、`extra`に生値で保持する。 |
+| `Projected Circuits` | ✓ | シート上の順序で`projected_circuits`に保存し、`PROJECTS_TO`エッジも作成する。 |
+| `Capability&Mechanism` | ✓ | 原文を`capability_mechanism`に保存し、分割して`capability`と`mechanism`にも保存する。履歴テーブルには`mechanism`を保存しない。 |
+| `Implementation of Uniform Circuit` | ✓ | `implementation_of_uniform_circuit`に保存する。`implementation`カラムは別列`Implementation`から取得する。 |
+| `Requirements Realization by Interface` | ✓ | `requirements_realization_by_interface`に保存する。 |
 | `Requirements` | ✓ | SQLの現行値・履歴テーブルに保存する。 |
 | `Output Semantics` | ✓ | SQLの現行値・履歴テーブルに保存する。 |
 | `Comments` | ✓ | SQLの現行値テーブルに保存する。 |
@@ -274,11 +277,16 @@ BIFの場合は `approval_source` にプロジェクトID、`verified_at` にイ
 | `project_key`, `node_id`, `source_row_no` | プロジェクト内部キー、`Node ID`、FRG行番号 | `(project_key, node_id)` がキー。 |
 | `node_role` | `Node ID` の接頭辞 | `R.` = Requirement, `C.` = Capability, `U.` = Uniform, `A.` = Assembly。 |
 | `capability`, `mechanism` | `Capability&Mechanism` | 区切りで分割。後半はMechanism。 |
+| `capability_mechanism` | `Capability&Mechanism` | 原文。符号化スキーム部分を含む。 |
+| `subnodes` | `Subnodes` | JSONB配列。シート上の順序。構造の正は`SUBNODE`エッジ。 |
+| `projected_circuits` | `Projected Circuits` | JSONB配列。シート上の順序。構造の正は`PROJECTS_TO`エッジ。 |
+| `implementation_of_uniform_circuit` | `Implementation of Uniform Circuit` |  |
+| `requirements_realization_by_interface` | `Requirements Realization by Interface` |  |
 | `requirements` | `Requirements` |  |
 | `output_semantics` | `Output Semantics` |  |
 | `interface` | `Interface` | `Projected Circuits`とは別列。 |
 | `implementation` | `Implementation` |  |
-| `region_category` | `Region Category` | DDL v4.6の制約値に正規化。 |
+| `region_category` | `Region Category` | DDL v4.6以降の制約値に正規化。 |
 | `circuit_id` | `Circuit ID` |  |
 | `comments` | `Comments` | 現行値テーブルに保存。 |
 | `extra` | 解釈対象外列 | JSONB。 |
@@ -306,7 +314,9 @@ BIFの場合は `approval_source` にプロジェクトID、`verified_at` にイ
 | `changed_by` | Project第1表 `Contributor`、なければ `--contributor` |  |
 | `change_note` | 固定値 | `Initial import`。 |
 
-履歴テーブルには `Comments`, `Circuit ID`, `mechanism`, `extra` は保存されない。
+履歴テーブルには `Comments`, `Circuit ID`, `mechanism`, `extra` と、DDL v4.7で追加した
+`subnodes`, `projected_circuits`, `capability_mechanism`, `implementation_of_uniform_circuit`,
+`requirements_realization_by_interface` は保存されない。
 
 ## 7. インポートログ
 
@@ -324,5 +334,5 @@ BIFの場合は `approval_source` にプロジェクトID、`verified_at` にイ
 
 `records_inserted` は全レコードの合計ではなく、FRGノード件数。
 したがって `project_kind=bif` ではCircuitやConnectionを投入していても `0` になる。
-なお、現行コードは `notes` にインポーター版を `v3.3` と記録するが、実ファイルの版は `v3.16`。
+なお、現行コードは `notes` にインポーター版を `v3.3` と記録するが、実ファイルの版は `v3.17`。
 ログの版数文字列は現行コード上の不整合である。

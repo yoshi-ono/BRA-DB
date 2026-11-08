@@ -1,6 +1,6 @@
 """
 export_bra_nodes.py
-BRA-DB 全BRA Node 出力・完備性検証プログラム v1.0
+BRA-DB 全BRA Node 出力・完備性検証プログラム v1.1
 
 目的:
     import_bra_project.py の逆向き処理。BRA-DB（PostgreSQL + Apache AGE）から
@@ -41,6 +41,13 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v1.0
     - import_bra_project.py v3.1 / bradb_ddl_v4.sql + bradb_migration_v4_to_v41.sql を前提とする。
 
 変更履歴:
+    v1.1 (2026-11-08): DDL v4.7 の新しい列に対応（import v3.17）
+        - FRG の Subnodes / Projected Circuits は、保存済みの並びがAGEエッジと
+          同じ要素ならシート上の順序で出力する。
+        - FRG の Capability&Mechanism は、保存済みの原文を分割した結果が
+          capability / mechanism と一致すれば原文を出力する。
+        - Implementation of Uniform Circuit / Requirements Realization by Interface /
+          Connections の Project ID を専用列から出力する。
     v1.0 (2026-11-08): BRAシートのデータシートは手動入力列のみ出力する。
         - ヘッダー名で列を選択し、FRGの同名転記列は出力しない。
         - 保存済みのSQL属性とAGEエッジから入力値を復元する。
@@ -135,7 +142,7 @@ from datetime import datetime
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
-from import_bra_project import CAPABILITY_MECHANISM_DELIMITER
+from import_bra_project import CAPABILITY_MECHANISM_DELIMITER, _split_capability_mechanism
 
 logging.basicConfig(
     level=logging.INFO,
@@ -236,7 +243,9 @@ BRA_SHEET_DB_COLUMNS = {
         "r_relation": "receiver_relation", "r_notation": "receiver_notation",
         "measurement": "measurement_method", "pointers_lit": "pointers_on_literature",
         "pointers_fig": "pointers_on_figure", "in_depth": "in_depth_literature",
+        "project_id": "sheet_project_id",
     },
+    "frg": {"projected": "projected_circuits"},
 }
 
 
@@ -529,14 +538,10 @@ def export_bra_sheets_data(cur, project_id: str, edges=None, *, render_input=Tru
                 field = mapped.get(i)
                 db_col = BRA_SHEET_DB_COLUMNS.get(sheet, {}).get(field, field)
                 if render_input and sheet == "frg" and field in ("subnodes", "projected"):
-                    line.append(frg_edges.get((field, rec["node_id"]), ""))
+                    line.append(_frg_enumerated_value(
+                        rec.get(db_col), frg_edges.get((field, rec["node_id"]), [])))
                 elif render_input and sheet == "frg" and field == "capability" and db_col in rec:
-                    capability = _sheet_value(rec[db_col])
-                    mechanism = _sheet_value(rec.get("mechanism"))
-                    line.append(
-                        f"{capability}\n{CAPABILITY_MECHANISM_DELIMITER}\n{mechanism}"
-                        if mechanism else capability
-                    )
+                    line.append(_frg_capability_value(rec))
                 elif db_col and not db_col.startswith("__") and db_col in rec:
                     if render_input and sheet == "circuits" and db_col == "sub_circuit_ids":
                         line.append(_sheet_enumerated(rec[db_col]))
@@ -604,8 +609,38 @@ def _frg_sheet_edge_values(edges):
     result = {}
     for key, items in grouped.items():
         items.sort(key=lambda item: (item[0] is None, item[0] or 0, item[1]))
-        result[key] = _sheet_enumerated([target for _, target in items])
+        result[key] = [target for _, target in items]
     return result
+
+
+def _frg_enumerated_value(saved, edge_targets):
+    """Subnodes / Projected Circuits のセル値を返す。
+
+    構造の正はAGEエッジ。列に保存した並びが同じ要素なら、シート上の順序で出力する。
+    エッジが編集されて食い違う場合や、列が未保存の場合はエッジから組み立てる。
+    """
+    if isinstance(saved, str):
+        saved = json.loads(saved)
+    if (isinstance(saved, list) and all(isinstance(v, str) for v in saved)
+            and set(saved) == set(edge_targets)):
+        return _sheet_enumerated(saved)
+    return _sheet_enumerated(edge_targets)
+
+
+def _frg_capability_value(rec):
+    """Capability&Mechanism のセル値を返す。
+
+    属性の正は capability / mechanism。保存済みの原文を分割した結果が一致すれば
+    原文（符号化スキーム部を含む）を出力し、編集で食い違う場合は分割値から組み立てる。
+    """
+    capability = rec.get("capability") or None
+    mechanism = rec.get("mechanism") or None
+    raw = rec.get("capability_mechanism")
+    if raw and _split_capability_mechanism(raw) == (capability, mechanism):
+        return raw
+    capability, mechanism = _sheet_value(capability), _sheet_value(mechanism)
+    return (f"{capability}\n{CAPABILITY_MECHANISM_DELIMITER}\n{mechanism}"
+            if mechanism else capability)
 
 
 def _sheet_input_indices(sheet, entry):
@@ -714,8 +749,9 @@ def write_bra_sheets(outdir, project_id, sheets: dict) -> None:
             )
         elif entry["rows"] and sheet == "frg":
             logger.warning(
-                "FRGの関係は保存済みAGEエッジから復元します。未作成のエッジと"
-                "Projected Circuitsの元の順序、未保存の符号化スキームは復元できません"
+                "FRGの関係は保存済みAGEエッジから復元します。エッジと保存済みの列が"
+                "食い違う行と、DDL v4.7より前に取り込んだ行では、未作成のエッジ、"
+                "Projected Circuitsの元の順序、符号化スキームは復元できません"
             )
         path = os.path.join(outdir, f"{_safe_name(project_id)}_{output_names[sheet]}.csv")
         with open(path, "w", encoding="utf-8", newline="") as f:
