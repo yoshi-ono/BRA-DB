@@ -23,6 +23,21 @@ Projectシートが存在しない場合は警告を出して読み取り範囲�
 データシートの解釈対象外列は本体テーブルの `extra` JSONB に保持する。ただし、列解決済みでも
 書き込み先がない列は `extra` に入らず、保存されない場合がある（各節参照）。
 
+### BRAシート形式での出力
+
+[`export_bra_nodes.py`](../export_bra_nodes.py) の `--format bra_sheets` は、Projectシートを
+保存済みの行のまま出力し、References・Circuits・Connections・FRGは手動入力項目のみを
+それぞれ6・15・16・10列で出力する。ヘッダーに存在しない入力項目は警告のうえ空欄にする。
+数式列を含まないため、CSVをそのまま再インポートせず、数式のある元シートへ列名ごとに転記し、
+数式の計算後にシート全体をCSVに出力してから再インポートする。
+
+DBに保存されていない値は復元できない。特にReferencesのContributorは元シート値ではなく
+取り込み時の指定値であり、ReferencesとCircuitsのProject ID、CircuitsのSuper Classは
+現行インポーターでは保存されない。FRGのSubnodesとProjected Circuitsは保存済みのAGEエッジから
+再構成するため、未作成のエッジやProjected Circuitsの元の順序は復元できない。
+Capability&Mechanismは保存済みのcapabilityとmechanismを結合するが、符号化スキーム部分は
+保存されないため含まれない。
+
 `--replace` を指定すると既存プロジェクトのデータを入れ直す。プロジェクト行は削除せず、
 `project_key` を維持して更新し、`version` を加算する。Connection、FRG、プロジェクトと文献の対応、
 履歴・ログなどプロジェクトに属するデータは入れ直すが、共有Circuitや共有文献は削除しない。

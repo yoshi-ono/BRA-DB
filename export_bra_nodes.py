@@ -1,6 +1,6 @@
 """
 export_bra_nodes.py
-BRA-DB 全BRA Node 出力・完備性検証プログラム v0.9
+BRA-DB 全BRA Node 出力・完備性検証プログラム v1.0
 
 目的:
     import_bra_project.py の逆向き処理。BRA-DB（PostgreSQL + Apache AGE）から
@@ -9,9 +9,8 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.9
         (2) 完備性レポート（件数・SQL/AGE整合・属性網羅・既知不具合の兆候）を出す。
     あわせて、起点選択のための選択元リスト（Project ID / Node ID）を出力する。
 
-    パブコメ列の設計（田和辻さん）を待たずに着手できる「出力の器」であり、
-    後からパブコメ列を足すだけで済むよう、まず出力本体と完備性を固める。
-    同時に、取り込み側（import）で失われた情報を炙り出す検査にもなる。
+    BRAシート形式では入力列のみを出力し、数式で計算される列は出力しない。
+    あわせて、取り込み側（import）で失われた情報の検査にも利用できる。
 
 セレクタ（出力対象BRANodeの絞り込み）:
     - Project ID     : MATCH (n:BRANode {project_id})                       … --project_id / --all
@@ -19,7 +18,7 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.9
     - BIF器官（単層）: 本版では未実装（別途）
 
 リストモード（起点を選ぶためのカタログ出力）:
-    - --format bra_sheets : 取り込み元と同じ5シート構成へ復元（原本行から）
+    - --format bra_sheets : Projectと4データシートの入力列をCSV出力
     - --list projects : project_id + project_kind + roi_label + tlf + ノード件数
     - --list nodes    : node_id + project_id + node_role + capability + requirements + circuit_id
                         （既定=全ロール / --role で絞り込み）
@@ -42,6 +41,9 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.9
     - import_bra_project.py v3.1 / bradb_ddl_v4.sql + bradb_migration_v4_to_v41.sql を前提とする。
 
 変更履歴:
+    v1.0 (2026-11-08): BRAシートのデータシートは手動入力列のみ出力する。
+        - ヘッダー名で列を選択し、FRGの同名転記列は出力しない。
+        - 保存済みのSQL属性とAGEエッジから入力値を復元する。
     v0.9 (2026-09-22): BRAシート出力のファイル名をシート名の大文字小文字に合わせるよう変更（仕様変更）
         - {project_id}_Project.csv / References.csv / Circuits.csv /
           Connections.csv / FRG.csv の命名で出力する。
@@ -110,6 +112,15 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v0.9
 
     # 完備性レポートのみ（ファイル出力なし）
     python export_bra_nodes.py --project_id YT25ITcAssociativeMemory --verify_only --user onodera --password xxx
+
+BRAシート出力:
+    --format bra_sheets はProjectシートをそのまま出力し、References / Circuits /
+    Connections / FRGは入力項目のみを固定の列順で出力する。数式列は含まないため、
+    テンプレートへ列名ごとに転記し、数式計算後のシートを再インポートする。
+    現行インポーターが保存しない値（CircuitsのSuper Class、References/Circuitsの
+    Project ID、Capability&Mechanismの符号化スキーム部分など）は復元できない。
+    SubnodesとProjected Circuitsは保存済みAGEエッジから再構成するため、
+    未作成のエッジは復元できず、Projected Circuitsの元の順序も保持されない。
 """
 
 import argparse
@@ -123,6 +134,8 @@ from datetime import datetime
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
+
+from import_bra_project import CAPABILITY_MECHANISM_DELIMITER
 
 logging.basicConfig(
     level=logging.INFO,
@@ -168,6 +181,63 @@ CONNECTION_COLS = [
 PROJECTS_EDGE_PROPS = [
     "connection_key", "derived_flow", "approval_status",
 ]
+
+BRA_SHEET_INPUT_FIELDS = {
+    "references": (
+        "DOI", "BibTex", "Litterature type", "Alternative URL",
+        "Contributor", "Project ID",
+    ),
+    "circuits": (
+        "Circuit ID", "Source of ID", "Names", "DHBA: graph_order",
+        "Sub-Circuits", "Super Class", "Uniform", "Transmitter", "Modulation Type",
+        "Size", "Output Semantics (0)", "Physiological Data", "Comments",
+        "Contributor", "Project ID",
+    ),
+    "connections": (
+        "Sender Circuit ID (sCID)", "sCID relation", "Notation of sCID in Literature",
+        "Receiver Circuit ID (rCID)", "rCID relation", "Notation of rCID in Literature",
+        "Size", "Comments", "Reference ID", "Taxon", "Measurement method",
+        "Pointers on literature", "Pointers on figure", "In-depth literature",
+        "Contributor", "Project ID",
+    ),
+    "frg": (
+        "Node ID", "Subnodes", "Circuit ID", "Projected Circuits",
+        "Capability&Mechanism", "Implementation of Uniform Circuit",
+        "Requirements Realization by Interface", "Requirements", "Output Semantics",
+        "Comments",
+    ),
+}
+
+BRA_SHEET_INPUT_ALIASES = {
+    "references": {"Litterature type": ("Literature type",)},
+    "circuits": {
+        "DHBA: graph_order": ("DHBA: graph order", "graph_order", "graph order"),
+        "Sub-Circuits": ("Sub circuits",),
+        "Modulation Type": ("Functional form Type",),
+    },
+    "connections": {
+        "Sender Circuit ID (sCID)": ("Sender Circuit ID",),
+        "sCID relation": ("Sender relation",),
+        "Notation of sCID in Literature": ("Notation of sender in Literature",),
+        "Receiver Circuit ID (rCID)": ("Receiver Circuit ID",),
+        "rCID relation": ("Receiver relation",),
+        "Notation of rCID in Literature": ("Notation of receiver in Literature",),
+        "In-depth literature": ("In depth literature",),
+    },
+    "frg": {"Capability&Mechanism": ("Capability & Mechanism",)},
+}
+
+BRA_SHEET_DB_COLUMNS = {
+    "references": {"alt_url": "url"},
+    "circuits": {"sub_circuits": "sub_circuit_ids", "uniform": "is_uniform"},
+    "connections": {
+        "sender": "sender_circuit_id", "s_relation": "sender_relation",
+        "s_notation": "sender_notation", "receiver": "receiver_circuit_id",
+        "r_relation": "receiver_relation", "r_notation": "receiver_notation",
+        "measurement": "measurement_method", "pointers_lit": "pointers_on_literature",
+        "pointers_fig": "pointers_on_figure", "in_depth": "in_depth_literature",
+    },
+}
 
 
 # =============================================================================
@@ -391,13 +461,15 @@ def export_subcircuit_edges(cur, project_id: str) -> list:
     return out
 
 
-def export_bra_sheets_data(cur, project_id: str) -> dict:
+def export_bra_sheets_data(cur, project_id: str, edges=None, *, render_input=True) -> dict:
     """本体テーブルからBRAシートを再構成するためのデータを集める。
 
     v0.6: 取り込み時点の原本（旧 bradb_source_rows）ではなく、
     現在の本体テーブルから組み立てる。編集が反映されるようにするため。
 
-    戻り値: {sheet: {"columns": [列名...], "rows": [[値...], ...]}}
+    render_input=False の場合、行数の集計だけに使い入力値の再構成は行わない。
+    戻り値: {sheet: {"columns": [列名...], "mapped": {列番号: 対応名},
+                    "rows": [[値...], ...]}}
     """
     cur.execute("""
         SELECT project_key, sheet_headers, sheet_meta
@@ -432,6 +504,13 @@ def export_bra_sheets_data(cur, project_id: str) -> dict:
                           ORDER BY source_row_no NULLS LAST, node_id""", (project_key,)),
     }
 
+    if render_input and "frg" in headers:
+        if edges is None:
+            edges = export_edges(cur, project_id)
+        frg_edges = _frg_sheet_edge_values(edges)
+    else:
+        frg_edges = {}
+
     out = {}
     for sheet, spec in headers.items():
         if sheet not in queries:
@@ -447,15 +526,31 @@ def export_bra_sheets_data(cur, project_id: str) -> dict:
                 extra = json.loads(extra)
             line = []
             for i, cname in enumerate(columns):
-                db_col = mapped.get(i)
-                if db_col and not db_col.startswith("__") and db_col in rec:
-                    line.append(_sheet_value(rec[db_col]))
+                field = mapped.get(i)
+                db_col = BRA_SHEET_DB_COLUMNS.get(sheet, {}).get(field, field)
+                if render_input and sheet == "frg" and field in ("subnodes", "projected"):
+                    line.append(frg_edges.get((field, rec["node_id"]), ""))
+                elif render_input and sheet == "frg" and field == "capability" and db_col in rec:
+                    capability = _sheet_value(rec[db_col])
+                    mechanism = _sheet_value(rec.get("mechanism"))
+                    line.append(
+                        f"{capability}\n{CAPABILITY_MECHANISM_DELIMITER}\n{mechanism}"
+                        if mechanism else capability
+                    )
+                elif db_col and not db_col.startswith("__") and db_col in rec:
+                    if render_input and sheet == "circuits" and db_col == "sub_circuit_ids":
+                        line.append(_sheet_enumerated(rec[db_col]))
+                    elif render_input and sheet == "circuits" and db_col == "is_uniform" \
+                            and isinstance(rec[db_col], bool):
+                        line.append("TRUE" if rec[db_col] else "FALSE")
+                    else:
+                        line.append(_sheet_value(rec[db_col]))
                 else:
                     # 解釈しない列は extra から。列名が空の場合は位置で識別する。
                     key = (cname or "").strip() or f"__col{i + 1}"
                     line.append(_sheet_value(extra.get(key, "")))
             rows.append(line)
-        out[sheet] = {"columns": columns, "rows": rows}
+        out[sheet] = {"columns": columns, "mapped": mapped, "rows": rows}
 
     meta = prow["sheet_meta"]
     if meta:
@@ -478,6 +573,80 @@ def _sheet_value(v):
     if isinstance(v, (list, dict)):
         return json.dumps(v, ensure_ascii=False)
     return str(v)
+
+
+def _sheet_enumerated(values):
+    """列挙値をBRAシートのセミコロン区切りに戻す。"""
+    if values is None:
+        return ""
+    if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+        raise ValueError(f"BRAシートの列挙値は文字列のリストである必要があります: {values!r}")
+    return ";\n".join(values) + ";" if values else ""
+
+
+def _frg_sheet_edge_values(edges):
+    grouped = {}
+    for edge in edges:
+        field = {"SUBNODE": "subnodes", "PROJECTS_TO": "projected"}.get(edge["edge_type"])
+        if field is None:
+            continue
+        source, target = edge.get("from"), edge.get("to")
+        if not source or not target:
+            logger.warning("FRGの%sエッジにIDがなく、シートに復元できません: %s",
+                           edge["edge_type"], edge)
+            continue
+        order = edge.get("prop") if field == "subnodes" else None
+        if order is not None and (not isinstance(order, int) or isinstance(order, bool)):
+            logger.warning("SUBNODEエッジの順序が不正です: %s", edge)
+            order = None
+        grouped.setdefault((field, source), []).append((order, str(target)))
+
+    result = {}
+    for key, items in grouped.items():
+        items.sort(key=lambda item: (item[0] is None, item[0] or 0, item[1]))
+        result[key] = _sheet_enumerated([target for _, target in items])
+    return result
+
+
+def _sheet_input_indices(sheet, entry):
+    header = entry.get("header") or entry["columns"] or []
+    normalized = [(name or "").strip().casefold() for name in header]
+    mapped = {int(index): name for index, name in (entry.get("mapped") or {}).items()}
+    aliases = BRA_SHEET_INPUT_ALIASES.get(sheet, {})
+    indices = []
+    missing = []
+    for field in BRA_SHEET_INPUT_FIELDS[sheet]:
+        names = {name.casefold() for name in (field, *aliases.get(field, ()))}
+        candidates = [i for i, name in enumerate(normalized) if name in names]
+        if not candidates:
+            missing.append(field)
+            indices.append(None)
+            continue
+        if sheet == "frg" and field in ("Node ID", "Circuit ID"):
+            logical_name = {"Node ID": "node_id", "Circuit ID": "circuit_id"}[field]
+            mapped_positions = {i for i, name in mapped.items() if name == logical_name}
+            if mapped_positions:
+                candidates = [i for i in candidates if i in mapped_positions]
+                if not candidates:
+                    missing.append(field)
+                    indices.append(None)
+                    continue
+        if len(candidates) > 1:
+            if sheet == "frg" and field in ("Node ID", "Circuit ID"):
+                subnodes = [i for i, name in enumerate(normalized) if name == "subnodes"]
+                if len(subnodes) == 1:
+                    anchor = subnodes[0]
+                    body = [i for i in candidates
+                            if (i < anchor if field == "Node ID" else i > anchor)]
+                    if body:
+                        candidates = [max(body) if field == "Node ID" else min(body)]
+            if len(candidates) != 1:
+                raise ValueError(f"{sheet}シートの入力列 '{field}' が重複し、位置を特定できません")
+        indices.append(candidates[0])
+    if missing:
+        logger.warning("%sシートの入力列がヘッダーにありません: %s。該当列は空欄で出力します",
+                       sheet, ", ".join(missing))
+    return indices
 
 
 def export_source_rows(cur, project_id: str) -> dict:
@@ -515,11 +684,11 @@ def export_source_rows(cur, project_id: str) -> dict:
 
 
 def write_bra_sheets(outdir, project_id, sheets: dict) -> None:
-    """原本行から取り込み元と同じ5シート構成のCSVを復元する。"""
+    """Projectはそのまま、データシートは入力列だけをCSV出力する。"""
     os.makedirs(outdir, exist_ok=True)
     if not sheets:
-        logger.warning("原本行がありません。--format bra_sheets での復元はできません "
-                       "（import v3.2 より前に取り込まれた可能性）")
+        logger.warning("BRAシートの保存済み列情報がありません。"
+                       "--format bra_sheets での出力はできません")
         return
     output_names = {
         "project": "Project",
@@ -531,16 +700,37 @@ def write_bra_sheets(outdir, project_id, sheets: dict) -> None:
     for sheet in ("project", "references", "circuits", "connections", "frg"):
         entry = sheets.get(sheet)
         if not entry:
-            logger.warning("シート '%s' の原本行がありません（スキップ）", sheet)
+            logger.warning("シート '%s' の列情報またはメタ情報がありません（スキップ）", sheet)
             continue
+        indices = _sheet_input_indices(sheet, entry) if sheet != "project" else []
+        if entry["rows"] and sheet == "references":
+            logger.warning(
+                "ReferencesのContributorはDBに保存された値です。"
+                "元のContributorやProject IDが保存されていない場合、原文は復元できません"
+            )
+        elif entry["rows"] and sheet == "circuits":
+            logger.warning(
+                "CircuitsのSuper ClassとProject IDは、DBに保存されていない場合は空欄です"
+            )
+        elif entry["rows"] and sheet == "frg":
+            logger.warning(
+                "FRGの関係は保存済みAGEエッジから復元します。未作成のエッジと"
+                "Projected Circuitsの元の順序、未保存の符号化スキームは復元できません"
+            )
         path = os.path.join(outdir, f"{_safe_name(project_id)}_{output_names[sheet]}.csv")
         with open(path, "w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
-            header = entry.get("header") or entry["columns"]
-            if header:
-                w.writerow(header)
-            w.writerows(entry["rows"])
-        logger.info("復元: %s (%d行)", path, len(entry["rows"]))
+            if sheet == "project":
+                header = entry.get("header") or entry["columns"]
+                if header:
+                    w.writerow(header)
+                w.writerows(entry["rows"])
+            else:
+                w.writerow(BRA_SHEET_INPUT_FIELDS[sheet])
+                for row in entry["rows"]:
+                    w.writerow([row[i] if i is not None and i < len(row) else ""
+                                for i in indices])
+        logger.info("出力: %s (%d行)", path, len(entry["rows"]))
 
 
 def export_local_circuits(cur, circuit_ids=None) -> list:
@@ -851,7 +1041,8 @@ def export_one(cur, project_id, outdir, fmt, verify_only, subtree_root=None) -> 
         scope = "project"
 
     scope_ids = {n["node_id"] for n in nodes}
-    edges = export_edges(cur, project_id)
+    all_edges = export_edges(cur, project_id)
+    edges = all_edges
     if subtree_root:
         edges = [e for e in edges if e["from"] in scope_ids]
 
@@ -884,7 +1075,10 @@ def export_one(cur, project_id, outdir, fmt, verify_only, subtree_root=None) -> 
     else:
         circuits = bif + local
 
-    source_sheets = export_bra_sheets_data(cur, project_id)
+    source_sheets = export_bra_sheets_data(
+        cur, project_id, edges=all_edges,
+        render_input=fmt == "bra_sheets" and not verify_only,
+    )
 
     report = build_completeness_report(cur, project_id, nodes, edges, bif, local,
                                        scope=scope, subtree_root=subtree_root,
@@ -896,7 +1090,7 @@ def export_one(cur, project_id, outdir, fmt, verify_only, subtree_root=None) -> 
     if not verify_only:
         tag = project_id if not subtree_root else f"{project_id}__{subtree_root}"
         if fmt == "bra_sheets":
-            # 取り込み元と同じ5シート構成へ復元する
+            # Projectと各データシートの入力列を出力する
             write_bra_sheets(os.path.join(outdir, _safe_name(tag)), project_id, source_sheets)
         else:
             write_outputs(outdir, tag, nodes, edges, circuits, report, fmt,
@@ -926,7 +1120,8 @@ def main():
                         help="[非推奨] 全ロール出力は既定になりました（互換のため受理）")
 
     parser.add_argument("--out", default="./export", help="出力ディレクトリ（デフォルト: ./export）")
-    parser.add_argument("--format", choices=["csv", "json", "bra_sheets"], default="csv", help="出力形式")
+    parser.add_argument("--format", choices=["csv", "json", "bra_sheets"], default="csv",
+                        help="出力形式（bra_sheetsのデータシートは入力列のみ）")
     parser.add_argument("--verify_only", action="store_true",
                         help="[エクスポート] 完備性レポートのみ（ファイル出力なし）")
 
