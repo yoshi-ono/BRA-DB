@@ -417,9 +417,10 @@ def export_bra_sheets_data(cur, project_id: str) -> dict:
 
     # シートごとの取得元と、行を並べる基準
     queries = {
-        "references": ("""SELECT * FROM bradb_literature
-                          WHERE source_row_no IS NOT NULL
-                          ORDER BY source_row_no""", ()),
+        "references": ("""SELECT l.* FROM bradb_literature l
+                          JOIN bradb_project_literature pl USING (literature_key)
+                          WHERE pl.project_key = %s AND l.source_row_no IS NOT NULL
+                          ORDER BY l.source_row_no""", (project_key,)),
         "circuits":   ("""SELECT * FROM bradb_local_circuits
                           WHERE origin_project_key = %s
                           ORDER BY source_row_no NULLS LAST, circuit_id""", (project_key,)),
