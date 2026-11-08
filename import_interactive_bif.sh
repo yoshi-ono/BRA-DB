@@ -27,7 +27,7 @@ python3 import_bra_project.py \
   --contributor "Yudai Suzuki" \
   --host localhost \
   --port 5432 \
-  --dbname bra_db_v4_6 \
+  --dbname bra_db_v4_7 \
   --user "$BRA_DB_USER" \
   --password "$BRA_DB_PASSWORD" \
   "${replace_option[@]}" \
