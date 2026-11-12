@@ -101,6 +101,8 @@ erDiagram
         int origin_project_key FK
         jsonb extra
         int source_row_no
+        text super_class
+        text sheet_project_id
     }
 
     bradb_connections {
@@ -161,6 +163,8 @@ erDiagram
         timestamp updated_at
         jsonb extra
         int source_row_no
+        text sheet_contributor
+        text sheet_project_id
     }
 
     bradb_project_literature {

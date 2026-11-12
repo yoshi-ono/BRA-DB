@@ -72,12 +72,6 @@ BRA_SHEET_INPUT_HEADERS = {
     ],
 }
 
-UNRECOVERABLE_INPUT_FIELDS = {
-    "references": {"Contributor", "Project ID"},
-    "circuits": {"Super Class", "Project ID"},
-}
-
-
 class IntegrationFailure(RuntimeError):
     """統合テストを開始できない場合のエラー。"""
 
@@ -271,10 +265,9 @@ def compare_bra_sheets(expected_dir, actual_dir):
                 ) else ""
                 if sheet != "project" and row_index > 0 and expected_cell is not None \
                         and actual_cell is not None:
-                    if header in UNRECOVERABLE_INPUT_FIELDS.get(sheet, set()) or (
-                        sheet in ("circuits", "connections")
-                        and header == "Contributor" and not expected_cell.strip()
-                    ):
+                    # 空欄の Contributor は取り込み実行者で補われるため元に戻せない
+                    if sheet in ("circuits", "connections") \
+                            and header == "Contributor" and not expected_cell.strip():
                         stats["skipped_unrecoverable_cells"] += 1
                         continue
                     if column_index < len(indices) and indices[column_index] is None:

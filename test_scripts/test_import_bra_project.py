@@ -472,6 +472,40 @@ class TestDedicatedInputColumns(unittest.TestCase):
         self.assertEqual("sheet-project", connections[0].sheet_project_id)
         self.assertEqual({"Status": "done"}, connections[0].extra)
 
+    def test_reference_contributor_and_project_id_are_loaded(self):
+        header = ["Reference ID", "Doc. Link", "BibTex link", "DOI", "BibTex",
+                  "Litterature type", "Type", "Authors", "Title", "Journal names",
+                  "Alternative URL", "Contributor", "Project ID"]
+        rows = [
+            ["ref1", "", "", "", "", "", "", "", "", "", "", "sheet-person", "sheet-project"],
+            ["ref2", "", "", "", "", "", "", "", "", "", "", "", ""],
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_csv(directory, "references.csv", [header, *rows])
+            literatures = target._load_references_csv(path, "importer")
+
+        self.assertEqual(
+            [("importer", "sheet-person", "sheet-project"), ("importer", None, None)],
+            [(lit.contributor, lit.sheet_contributor, lit.sheet_project_id)
+             for lit in literatures],
+        )
+        self.assertIsNone(literatures[0].extra)
+
+    def test_circuit_super_class_and_project_id_are_loaded(self):
+        header = ["Circuit ID", "Source of ID", "Names", "DHBA: graph_order",
+                  "Sub-Circuits", "Super Class", "Uniform", "Transmitter",
+                  "Modulation Type", "Size", "Output Semantics (0)",
+                  "Physiological Data", "Comments", "Contributor", "Project ID"]
+        row = ["c1", "makeshift", "", "", "", "NCx; Junction", "", "", "", "", "",
+               "", "", "someone", "sheet-project"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_csv(directory, "circuits.csv", [header, row])
+            circuits = target._load_circuits_csv(path, "project")
+
+        self.assertEqual("NCx; Junction", circuits[0].super_class)
+        self.assertEqual("sheet-project", circuits[0].sheet_project_id)
+        self.assertIsNone(circuits[0].extra)
+
     def test_write_to_sql_stores_new_columns(self):
         bundle = target.ProjectBundle(
             project=target.ProjectData(
@@ -485,6 +519,12 @@ class TestDedicatedInputColumns(unittest.TestCase):
             connections=[target.ConnectionData(
                 sender_circuit_id="s", receiver_circuit_id="r",
                 sheet_project_id="sheet-project")],
+            local_circuits=[target.LocalCircuitData(
+                circuit_id="c1", source_of_id="makeshift",
+                super_class="NCx; Junction", sheet_project_id="circuit-project")],
+            literatures=[target.LiteratureData(
+                literature_id="ref1", contributor="importer",
+                sheet_contributor="sheet-person", sheet_project_id="reference-project")],
         )
         cursor = MagicMock()
         cursor.fetchone.return_value = {
@@ -503,6 +543,10 @@ class TestDedicatedInputColumns(unittest.TestCase):
         for value in ("raw", "impl", "realization"):
             self.assertIn(value, node_params)
         self.assertIn("sheet-project", statements["bradb_connections"])
+        self.assertIn("NCx; Junction", statements["bradb_local_circuits"])
+        self.assertIn("circuit-project", statements["bradb_local_circuits"])
+        self.assertIn("sheet-person", statements["bradb_literature"])
+        self.assertIn("reference-project", statements["bradb_literature"])
 
 
 class TestFullCsvAuditHelpers(unittest.TestCase):

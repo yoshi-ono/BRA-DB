@@ -11,16 +11,23 @@
 --                   Implementation of Uniform Circuit（extra）
 --                   Requirements Realization by Interface（extra）
 --     Connections : Project ID（extra）
+--   また次の項目は列対応（mapped）があるのに、どこにも保存されていなかった。
+--     References  : Contributor（contributor には取り込み実行者が入り、シートの値は捨てていた）
+--                   Project ID
+--     Circuits    : Super Class / Project ID
 --
 -- 変更の要点:
 --   1. bradb_bra_nodes に5列を追加
 --   2. bradb_connections に sheet_project_id を追加
---   3. 既存データの extra に入っている値を新しい列へ移し、
+--   3. bradb_literature に sheet_contributor / sheet_project_id を追加
+--   4. bradb_local_circuits に super_class / sheet_project_id を追加
+--   5. 既存データの extra に入っている値を新しい列へ移し、
 --      bradb_projects.sheet_headers の列対応（mapped）を更新する
 --
 -- Subnodes / Projected Circuits / Capability&Mechanism の原文は既存データに残っていない。
 -- これらは再取り込みで埋まる。NULL の間、エクスポートは従来どおり
 -- AGEエッジと capability / mechanism から復元する。
+-- References / Circuits の4項目も既存データに残っていないため、再取り込みで埋まる。
 --
 -- 冪等。再実行しても同じ結果になる。
 -- =============================================================================
@@ -65,7 +72,37 @@ COMMENT ON COLUMN bradb_connections.sheet_project_id IS
     'Connectionsシート Project ID 列の値（シート記載のまま）。所属プロジェクトは project_key';
 
 -- -----------------------------------------------------------------------------
--- 3. 既存データの extra から新しい列へ移す
+-- 3. bradb_literature への列追加
+-- -----------------------------------------------------------------------------
+-- contributor は取り込み実行者（NOT NULL）のまま残し、シートの値は別列に持つ。
+-- シートの Contributor 列は空欄が多く、実行者で補うと元の値に戻せないため。
+
+ALTER TABLE bradb_literature
+    ADD COLUMN IF NOT EXISTS sheet_contributor TEXT,
+    ADD COLUMN IF NOT EXISTS sheet_project_id  TEXT;
+
+COMMENT ON COLUMN bradb_literature.sheet_contributor IS
+    'Referencesシート Contributor 列の値（シート記載のまま）。contributor は取り込み実行者';
+COMMENT ON COLUMN bradb_literature.sheet_project_id IS
+    'Referencesシート Project ID 列の値（シート記載のまま）';
+
+-- -----------------------------------------------------------------------------
+-- 4. bradb_local_circuits への列追加
+-- -----------------------------------------------------------------------------
+-- Super Class は "NCx" のような単独値と "NCx; Junction" のような列挙が混在するため、
+-- 分割せず原文で持つ。
+
+ALTER TABLE bradb_local_circuits
+    ADD COLUMN IF NOT EXISTS super_class      TEXT,
+    ADD COLUMN IF NOT EXISTS sheet_project_id TEXT;
+
+COMMENT ON COLUMN bradb_local_circuits.super_class IS
+    'Circuitsシート Super Class 列の原文';
+COMMENT ON COLUMN bradb_local_circuits.sheet_project_id IS
+    'Circuitsシート Project ID 列の値（シート記載のまま）。定義元プロジェクトは origin_project_key';
+
+-- -----------------------------------------------------------------------------
+-- 5. 既存データの extra から新しい列へ移す
 -- -----------------------------------------------------------------------------
 -- extra のキーはシートの列名（前後の空白を除いたもの）。
 -- シート復元が新しい列から値を読むよう、sheet_headers の mapped も更新する。
@@ -139,7 +176,7 @@ BEGIN
 END $$;
 
 -- -----------------------------------------------------------------------------
--- 4. 適用後の確認クエリ（手動実行用・コメント）
+-- 6. 適用後の確認クエリ（手動実行用・コメント）
 -- -----------------------------------------------------------------------------
 -- 新しい列の充足状況:
 --   SELECT p.project_id,
@@ -156,6 +193,10 @@ END $$;
 --   WHERE extra ?| ARRAY['Implementation of Uniform Circuit',
 --                        'Requirements Realization by Interface'];
 --   SELECT COUNT(*) FROM bradb_connections WHERE extra ? 'Project ID';
+--
+-- References / Circuits の新しい列（再取り込み後に埋まる）:
+--   SELECT COUNT(sheet_contributor), COUNT(sheet_project_id) FROM bradb_literature;
+--   SELECT COUNT(super_class), COUNT(sheet_project_id) FROM bradb_local_circuits;
 
 --COMMIT;
 
@@ -165,6 +206,12 @@ END $$;
 -- 列を削除すると、extra から移した値と sheet_headers の対応も失われる。
 -- ロールバック後は対象プロジェクトを再取り込みすること。
 -- BEGIN;
+-- ALTER TABLE bradb_local_circuits
+--     DROP COLUMN IF EXISTS sheet_project_id,
+--     DROP COLUMN IF EXISTS super_class;
+-- ALTER TABLE bradb_literature
+--     DROP COLUMN IF EXISTS sheet_project_id,
+--     DROP COLUMN IF EXISTS sheet_contributor;
 -- ALTER TABLE bradb_connections DROP COLUMN IF EXISTS sheet_project_id;
 -- ALTER TABLE bradb_bra_nodes
 --     DROP COLUMN IF EXISTS requirements_realization_by_interface,

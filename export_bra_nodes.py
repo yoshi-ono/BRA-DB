@@ -48,6 +48,9 @@ BRA-DB 全BRA Node 出力・完備性検証プログラム v1.1
           capability / mechanism と一致すれば原文を出力する。
         - Implementation of Uniform Circuit / Requirements Realization by Interface /
           Connections の Project ID を専用列から出力する。
+        - References の Contributor / Project ID と Circuits の Super Class / Project ID を
+          専用列から出力する。References の Contributor は取り込み実行者ではなく
+          シート上の値を出力する。
     v1.0 (2026-11-08): BRAシートのデータシートは手動入力列のみ出力する。
         - ヘッダー名で列を選択し、FRGの同名転記列は出力しない。
         - 保存済みのSQL属性とAGEエッジから入力値を復元する。
@@ -235,8 +238,14 @@ BRA_SHEET_INPUT_ALIASES = {
 }
 
 BRA_SHEET_DB_COLUMNS = {
-    "references": {"alt_url": "url"},
-    "circuits": {"sub_circuits": "sub_circuit_ids", "uniform": "is_uniform"},
+    "references": {
+        "alt_url": "url", "contributor": "sheet_contributor",
+        "project_id": "sheet_project_id",
+    },
+    "circuits": {
+        "sub_circuits": "sub_circuit_ids", "uniform": "is_uniform",
+        "project_id": "sheet_project_id",
+    },
     "connections": {
         "sender": "sender_circuit_id", "s_relation": "sender_relation",
         "s_notation": "sender_notation", "receiver": "receiver_circuit_id",

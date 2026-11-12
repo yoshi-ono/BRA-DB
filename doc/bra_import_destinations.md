@@ -31,9 +31,10 @@ Projectシートが存在しない場合は警告を出して読み取り範囲�
 数式列を含まないため、CSVをそのまま再インポートせず、数式のある元シートへ列名ごとに転記し、
 数式の計算後にシート全体をCSVに出力してから再インポートする。
 
-DBに保存されていない値は復元できない。特にReferencesのContributorは元シート値ではなく
-取り込み時の指定値であり、ReferencesとCircuitsのProject ID、CircuitsのSuper Classは
-現行インポーターでは保存されない。FRGのSubnodesとProjected Circuitsは保存済みのAGEエッジを
+DBに保存されていない値は復元できない。ReferencesのContributor / Project IDと
+CircuitsのSuper Class / Project IDはDDL v4.7から専用列に保存し、シート上の値をそのまま出力する
+（v4.7より前に取り込んだデータは再取り込みするまで空欄）。CircuitsとConnectionsのContributorは
+空欄を `--contributor` で補って保存するため、空欄だったセルは補った値で出力される。FRGのSubnodesとProjected Circuitsは保存済みのAGEエッジを
 正とし、`bradb_bra_nodes` に保存したシート上の並びがエッジと同じ要素の場合はその順序で出力する。
 Capability&Mechanismは保存済みの原文（`capability_mechanism`）を分割した結果が `capability` /
 `mechanism` と一致する場合は原文（符号化スキーム部分を含む）を出力し、一致しない場合は両者を結合する。
@@ -51,7 +52,6 @@ DDL v4.7より前に取り込んだデータは原文と並びを持たないた
 
 - `✓` 意味を解釈し、SQLカラムに反映する。
 - `△` 意味は解釈しないが、非空値を `extra` JSONB に生値で保持する。
-- `×` このシート列の値は処理に使わず、`extra` にも保存しない。
 
 ## 2. Projectシート
 
@@ -99,8 +99,8 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 | `BibTex` | ✓ | `bradb_literature.bibtex`。 |
 | `Litterature type` | ✓ | `bradb_literature.literature_type`。綴り違いを含むヘッダー名を認識する。 |
 | `Alternative URL` | ✓ | `bradb_literature.url`。 |
-| `Contributor` | × | シート値は使わない。文献マスタの`contributor`にはCLIの`--contributor`を設定する。 |
-| `Project ID` | × | 列として認識するが値は使わず、`extra`にも保存しない。 |
+| `Contributor` | ✓ | シート記載のまま`sheet_contributor`に保存する。文献マスタの`contributor`には従来どおりCLIの`--contributor`を設定する。 |
+| `Project ID` | ✓ | 意味解釈には使わず、シート記載のまま`sheet_project_id`に保存する。 |
 
 ### SQL層
 
@@ -116,9 +116,11 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 | `title` | `Title` |  |
 | `authors` | `Authors` |  |
 | `journal_name` | `Journal names` |  |
-| `contributor` | CLIの `--contributor` | Referencesシートの `Contributor` 列は使わない。 |
+| `contributor` | CLIの `--contributor` | 取り込み実行者。シートの値は `sheet_contributor`。 |
 | `extra` | 解釈対象外列 | JSONB。 |
 | `source_row_no` | Referencesシート行番号 | 1始まり。 |
+| `sheet_contributor` | `Contributor` | シート記載のまま。空欄は `NULL`。 |
+| `sheet_project_id` | `Project ID` | シート記載のまま。 |
 
 #### `bradb_project_literature`（プロジェクトと文献の関連）
 
@@ -128,8 +130,8 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 | `literature_key` | `Reference ID` から解決 |  |
 | `contributor` | Project第1表の `Contributor`、なければCLIの `--contributor` |  |
 
-文献マスタは `literature_id` の競合時にシート値で更新する。`Doc. Link`, `BibTex link`, `Type`,
-`Project ID` は列として認識されるが、現行コードに保存先がなく `extra` にも入らない。
+文献マスタは `literature_id` の競合時にシート値で更新する。`Doc. Link`, `BibTex link`, `Type`
+は列として認識されるが、現行コードに保存先がなく `extra` にも入らない。
 ## 4. Circuitsシート
 
 | 入力項目 | 判定 | 実際の扱い |
@@ -139,7 +141,7 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 | `Names` | ✓ | SQLに保存する。 |
 | `DHBA: graph_order` | ✓ | 数値化してSQLに保存する。 |
 | `Sub-Circuits` | ✓ | SQLのJSON配列に反映する。 |
-| `Super Class` | × | 読み込み対象だがDBへ保存せず、`extra`にも残らない。 |
+| `Super Class` | ✓ | 分割せず原文のまま`super_class`に保存する。 |
 | `Uniform` | ✓ | 真偽値化してSQLに保存する。 |
 | `Transmitter` | ✓ | SQLに保存する。 |
 | `Modulation Type` | ✓ | SQLに保存する。 |
@@ -148,7 +150,7 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 | `Physiological Data` | ✓ | SQLに保存する。 |
 | `Comments` | ✓ | SQLに保存する。 |
 | `Contributor` | ✓ | SQLに保存する。空ならCLIの`--contributor`を使う。 |
-| `Project ID` | × | 列として認識するが値は使わず、`extra`にも保存しない。 |
+| `Project ID` | ✓ | 意味解釈には使わず、シート記載のまま`sheet_project_id`に保存する。 |
 
 Circuitsシートは `Source of ID` で投入対象を絞らず、Circuit IDがある全行を読み込む。読み込み後の分類は次のとおり。
 
@@ -164,7 +166,7 @@ SQL側で更新せず警告してスキップし、グラフ側でも同様に�
 
 ### SQL層: `bradb_local_circuits`
 
-テーブル名は従来のままだが、DDL v4.6では local / bif の両方を収容するCircuitマスタである。
+テーブル名は従来のままだが、DDL v4.6以降では local / bif の両方を収容するCircuitマスタである。
 
 | DBカラム名 | シート列名・入力元 | 備考 |
 |---|---|---|
@@ -190,9 +192,10 @@ SQL側で更新せず警告してスキップし、グラフ側でも同様に�
 | `output_semantics_0` | `Output Semantics (0)` |  |
 | `physiological_data` | `Physiological Data` |  |
 | `comments` | `Comments` |  |
+| `super_class` | `Super Class` | 原文のまま。`NCx` のような単独値と `NCx; Junction` のような列挙が混在するため分割しない。 |
+| `sheet_project_id` | `Project ID` | シート記載のまま。定義元プロジェクトは `origin_project_key`。 |
 
-`Super Class` は列を解決してデータクラスへ読み込むが、SQLの書き込み対象に含まれず、
-`extra` からも除外されるため現行実装では保存されない。シート上の `Project ID` も同様に保存されない。
+`super_class` と `sheet_project_id` はDDL v4.7で追加した。それ以前の取り込みでは保存されていない。
 `--id_format layer_first` を指定した場合はCircuit IDを最初の `.` で分割して
 `layer` と `region` を導出する。既定の `none` ではCircuit ID全体を `region` とし、`layer` はNULL。
 

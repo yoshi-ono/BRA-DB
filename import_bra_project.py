@@ -54,6 +54,11 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         - FRG: Implementation of Uniform Circuit / Requirements Realization by Interface を
           extra から専用列へ移す。
         - Connections: Project ID を extra から bradb_connections.sheet_project_id へ移す。
+        - References: Contributor / Project ID を bradb_literature.sheet_contributor /
+          sheet_project_id に保存する。従来シートの値は捨てていた
+          （contributor は従来どおり取り込み実行者）。
+        - Circuits: Super Class の原文を bradb_local_circuits.super_class に、
+          Project ID を sheet_project_id に保存する。従来はどちらも捨てていた。
     v3.16 (2026-10-12): --replace で Circuit を削除せず更新するよう変更（小野寺さん提案）
         - Circuit は他プロジェクトから circuit_id で参照される共有語彙のため、文献と同じく
           --replace でも削除しない。従来は WholeBIF を入れ替えると、それを参照する
@@ -579,7 +584,8 @@ class LocalCircuitData:
     output_semantics_0: Optional[str] = None
     physiological_data: Optional[str] = None
     comments: Optional[str] = None
-    super_class: Optional[list] = None           # Super Class（テンプレート実列・エラー124）
+    super_class: Optional[str] = None            # Super Class の原文（v3.17で保存開始）
+    sheet_project_id: Optional[str] = None       # v3.17: シートの Project ID 列
     extra: Optional[dict] = None                 # 解釈しない列（列名→値）
     source_row_no: Optional[int] = None
     region: Optional[str] = None                 # 所属領野（例: A8m_L）
@@ -635,6 +641,9 @@ class LiteratureData:
     title: Optional[str] = None
     authors: Optional[str] = None
     journal_name: Optional[str] = None
+    # v3.17: シートの Contributor / Project ID 列（contributor は取り込み実行者）
+    sheet_contributor: Optional[str] = None
+    sheet_project_id: Optional[str] = None
     extra: Optional[dict] = None             # 解釈しない列（列名→値）
     source_row_no: Optional[int] = None
 
@@ -1027,6 +1036,8 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
                 authors=_blank_if_placeholder(_safe_get(row, col["authors"])),
                 journal_name=_blank_if_placeholder(_safe_get(row, col["journal_name"])),
                 contributor=contributor,
+                sheet_contributor=_safe_get(row, col["contributor"]) or None,
+                sheet_project_id=_safe_get(row, col["project_id"]) or None,
                 extra=_extra_from_row(row, header, set(col.values())),
                 source_row_no=i + 1,
             ))
@@ -1113,7 +1124,8 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
                 output_semantics_0=_blank_if_placeholder(_safe_get(row, col["output_semantics_0"])),
                 physiological_data=_blank_if_placeholder(_safe_get(row, col["physiological_data"])),
                 comments=_blank_if_placeholder(_safe_get(row, col["comments"])),
-                super_class=_split_enumerated(_safe_get(row, col["super_class"], "")) or None,
+                super_class=_safe_get(row, col["super_class"]) or None,
+                sheet_project_id=_safe_get(row, col["project_id"]) or None,
                 sub_circuit_ids=sub_circuit_ids,
                 contributor=_safe_get(row, col["contributor"]) or None,
             ))
@@ -1843,9 +1855,10 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 is_uniform, transmitter, modulation_type, sub_circuit_ids, contributor,
                 region, layer, approval_status, approval_source, verified_at,
                 origin_project_key, extra, source_row_no,
-                size, output_semantics_0, physiological_data, comments
+                size, output_semantics_0, physiological_data, comments,
+                super_class, sheet_project_id
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      %s, %s, %s, %s)
+                      %s, %s, %s, %s, %s, %s)
             ON CONFLICT (circuit_id) DO UPDATE SET
                 circuit_kind       = EXCLUDED.circuit_kind,
                 source_of_id       = EXCLUDED.source_of_id,
@@ -1868,6 +1881,8 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 output_semantics_0 = EXCLUDED.output_semantics_0,
                 physiological_data = EXCLUDED.physiological_data,
                 comments           = EXCLUDED.comments,
+                super_class        = EXCLUDED.super_class,
+                sheet_project_id   = EXCLUDED.sheet_project_id,
                 updated_at         = NOW()
             WHERE bradb_local_circuits.origin_project_key IS NULL
                OR bradb_local_circuits.origin_project_key = EXCLUDED.origin_project_key
@@ -1881,6 +1896,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             json.dumps(lc.extra, ensure_ascii=False) if lc.extra else None,
             lc.source_row_no,
             lc.size, lc.output_semantics_0, lc.physiological_data, lc.comments,
+            lc.super_class, lc.sheet_project_id,
         ))
         row = cur.fetchone()
         if row is None:
@@ -1906,8 +1922,9 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
         cur.execute("""
             INSERT INTO bradb_literature (
                 literature_id, doi, url, literature_type, bibtex, contributor,
-                title, authors, journal_name, extra, source_row_no
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                title, authors, journal_name, extra, source_row_no,
+                sheet_contributor, sheet_project_id
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (literature_id) DO UPDATE SET
                 doi             = EXCLUDED.doi,
                 url             = EXCLUDED.url,
@@ -1919,6 +1936,8 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 contributor     = EXCLUDED.contributor,
                 extra           = EXCLUDED.extra,
                 source_row_no   = EXCLUDED.source_row_no,
+                sheet_contributor = EXCLUDED.sheet_contributor,
+                sheet_project_id  = EXCLUDED.sheet_project_id,
                 updated_at      = NOW()
             RETURNING (xmax = 0) AS was_inserted
         """, (
@@ -1927,6 +1946,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             lit.title, lit.authors, lit.journal_name,
             json.dumps(lit.extra, ensure_ascii=False) if lit.extra else None,
             lit.source_row_no,
+            lit.sheet_contributor, lit.sheet_project_id,
         ))
         row = cur.fetchone()
         if row and row["was_inserted"]:

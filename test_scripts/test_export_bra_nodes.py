@@ -96,8 +96,9 @@ class TestBraSheetInputExport(unittest.TestCase):
             [{
                 "literature_id": "computed-reference", "doi": "doi-1",
                 "bibtex": "bibtex-1", "literature_type": "article", "url": "url-1",
-                "contributor": "ref-contributor",
-                "extra": '{"Project ID": "ref-project", "Status": "computed"}',
+                "contributor": "importer", "sheet_contributor": "ref-contributor",
+                "sheet_project_id": "ref-project",
+                "extra": '{"Status": "computed"}',
             }],
             [{
                 "circuit_id": "c1", "source_of_id": "dhba", "names": "circuit name",
@@ -105,8 +106,8 @@ class TestBraSheetInputExport(unittest.TestCase):
                 "is_uniform": True, "transmitter": "GABA", "modulation_type": "type-1",
                 "size": "size-1", "output_semantics_0": "output-0",
                 "physiological_data": "phys-1", "comments": "circuit comment",
-                "contributor": "circuit-contributor",
-                "extra": {"Super Class": "parent;", "Project ID": "circuit-project"},
+                "contributor": "circuit-contributor", "super_class": "parent;",
+                "sheet_project_id": "circuit-project", "extra": {},
             }],
             [{
                 "sender_circuit_id": "sender", "sender_relation": "=",
@@ -299,6 +300,40 @@ class TestBraSheetInputExport(unittest.TestCase):
         self.assertEqual([["doi", ""]], sheets["references"]["rows"])
         self.assertEqual([["c1", "", ""]], sheets["circuits"]["rows"])
 
+    def test_reference_and_circuit_values_are_exported_from_dedicated_columns(self):
+        cursor = MagicMock()
+        cursor.fetchone.return_value = {
+            "project_key": 42,
+            "sheet_headers": {
+                "references": {
+                    "columns": ["DOI", "Contributor", "Project ID"],
+                    "mapped": {"0": "doi", "1": "contributor", "2": "project_id"},
+                },
+                "circuits": {
+                    "columns": ["Circuit ID", "Super Class", "Contributor", "Project ID"],
+                    "mapped": {"0": "circuit_id", "1": "super_class",
+                               "2": "contributor", "3": "project_id"},
+                },
+            },
+            "sheet_meta": None,
+        }
+        cursor.fetchall.side_effect = [
+            [
+                {"doi": "doi", "contributor": "importer", "sheet_contributor": "sheet-person",
+                 "sheet_project_id": "reference-project", "extra": {}},
+                # シートの Contributor が空欄なら、取り込み実行者で補わない
+                {"doi": "doi2", "contributor": "importer", "sheet_contributor": None,
+                 "sheet_project_id": None, "extra": {}},
+            ],
+            [{"circuit_id": "c1", "super_class": "gyrus;\nlobe", "contributor": "someone",
+              "sheet_project_id": "circuit-project", "extra": {}}],
+        ]
+        sheets = exporter.export_bra_sheets_data(cursor, "project", edges=[])
+        self.assertEqual([["doi", "sheet-person", "reference-project"], ["doi2", "", ""]],
+                         sheets["references"]["rows"])
+        self.assertEqual([["c1", "gyrus;\nlobe", "someone", "circuit-project"]],
+                         sheets["circuits"]["rows"])
+
     def test_direct_sheet_export_loads_frg_edges_if_not_supplied(self):
         cursor = MagicMock()
         cursor.fetchone.return_value = {
@@ -482,7 +517,7 @@ class TestExportIntegrationHelpers(unittest.TestCase):
             ok, result = target.compare_bra_sheets(expected, actual)
 
             self.assertTrue(ok, result)
-            self.assertEqual(4, result["stats"]["skipped_unrecoverable_cells"])
+            self.assertEqual(0, result["stats"]["skipped_unrecoverable_cells"])
 
     def test_compare_bra_sheets_rejects_extra_formula_columns(self):
         with tempfile.TemporaryDirectory() as expected_name, \
@@ -530,15 +565,11 @@ class TestExportIntegrationHelpers(unittest.TestCase):
                 values[header.index("Node ID")] = "R.root"
             actual_values = list(values)
             if sheet == "references":
-                actual_values[header.index("Contributor")] = "db-contributor"
-                actual_values[header.index("Project ID")] = ""
                 source_header = ["Reference ID", *header, "Formula"]
                 source_row = ["ref", *values, "calculated"]
             else:
                 if sheet == "circuits":
                     actual_values[header.index("Source of ID")] = "makeshift"
-                    actual_values[header.index("Super Class")] = ""
-                    actual_values[header.index("Project ID")] = ""
                 source_header = [*header, "Formula"]
                 source_row = [*values, "calculated"]
             source_rows = [source_header, source_row]

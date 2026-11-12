@@ -617,6 +617,8 @@ def audit_csv_to_sql(args, fixture_dir):
         "Litterature type": lambda value, row: ("literature_type", value.strip()),
         "BibTex": lambda value, row: ("bibtex", value.strip()),
         "BibTex ": lambda value, row: ("bibtex", value.strip()),
+        "Contributor": lambda value, row: ("sheet_contributor", value.strip()),
+        "Project ID": lambda value, row: ("sheet_project_id", value.strip()),
     }
     _audit_tabular_sheet(
         "references", sheets["references"], references, references_map,
@@ -636,12 +638,12 @@ def audit_csv_to_sql(args, fixture_dir):
         ),
         "Transmitter": lambda value, row: ("transmitter", value.strip()),
         "Modulation Type": lambda value, row: ("modulation_type", value.strip()),
+        "Super Class": lambda value, row: ("super_class", value.strip()),
         "Contributor": lambda value, row: ("contributor", value.strip()),
-        "Project ID": lambda value, row: ("__project_id__", PROJECT_ID),
+        "Project ID": lambda value, row: ("sheet_project_id", value.strip()),
     }
     for row in circuits:
         row["sub_circuit_ids"] = _json_value(row.get("sub_circuit_ids"))
-        row["__project_id__"] = PROJECT_ID
         if row.get("graph_order") is not None:
             row["graph_order"] = float(row["graph_order"])
     _audit_tabular_sheet(
