@@ -416,7 +416,12 @@ class TestReplaceSafety(ImportProjectTestCase):
 class TestReviewEndLineWarnings(unittest.TestCase):
     """Review End Line までの行を取り込めなかった場合に WARNING を出すことを検証する。"""
 
-    HEADER = "Sender Circuit ID,,,Receiver Circuit ID\n"
+    HEADER = (
+        "Sender Circuit ID,SCID Relation,Notation of SCID,Receiver Circuit ID,"
+        "RCID Relation,Notation of RCID,Size,Comments,Reference ID,Taxon,"
+        "Measurement method,Pointers on literature,Pointers on figure,"
+        "In-depth literature,Contributor\n"
+    )
 
     def load_connections(self, body: str, review_endline):
         with tempfile.TemporaryDirectory() as directory:
