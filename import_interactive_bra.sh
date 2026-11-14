@@ -19,7 +19,7 @@ case "$replace_answer" in
 esac
 
 python3 import_bra_project.py \
-  --dir ./import/bra \
+  --dir ./import/bra/TestData \
   --project_id YT25ITcAssociativeMemory \
   --roi_circuit_id "対象脳領域のCircuit ID" \
   --tlf "TLFの説明" \
