@@ -404,11 +404,47 @@ class TestReplaceSafety(ImportProjectTestCase):
 
         sql_texts = [entry.args[0] for entry in cursor.execute.call_args_list]
         self.assertTrue(any("bradb_review_comments" in sql for sql in sql_texts))
-        self.assertTrue(any("DELETE FROM bradb_projects" in sql for sql in sql_texts))
         self.assertIn(
-            call("DELETE FROM bradb_projects WHERE project_key = %s", (42,)),
+            call("DELETE FROM bradb_connections WHERE project_key = %s", (42,)),
             cursor.execute.call_args_list,
         )
+        # プロジェクト行とインポートログは削除しない（ログは常に追記）
+        self.assertFalse(any("DELETE FROM bradb_projects" in sql for sql in sql_texts))
+        self.assertFalse(any("DELETE FROM bradb_import_log" in sql for sql in sql_texts))
+
+
+class TestReviewEndLineWarnings(unittest.TestCase):
+    """Review End Line までの行を取り込めなかった場合に WARNING を出すことを検証する。"""
+
+    HEADER = "Sender Circuit ID,,,Receiver Circuit ID\n"
+
+    def load_connections(self, body: str, review_endline):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Connections.csv"
+            path.write_text(self.HEADER + body, encoding="utf-8")
+            with self.assertLogs(target.logger, level="INFO") as logs:
+                connections = target._load_connections_csv(str(path), "c", review_endline)
+        warnings = [r.getMessage() for r in logs.records if r.levelname == "WARNING"]
+        return connections, warnings
+
+    def test_skipped_rows_within_range_are_warned(self):
+        body = "A,,,B\n,,,\nC,,,\nD,,,E\nF,,,G\n"
+        connections, warnings = self.load_connections(body, review_endline=5)
+
+        self.assertEqual(len(connections), 2)
+        self.assertTrue(any("2件" in w and "4件" in w for w in warnings))
+        self.assertTrue(any("空行" in w and "シート行: 3" in w for w in warnings))
+        self.assertTrue(any("読み飛ばしました" in w and "シート行: 4" in w for w in warnings))
+
+    def test_csv_shorter_than_review_end_line_is_warned(self):
+        _, warnings = self.load_connections("A,,,B\n", review_endline=4)
+
+        self.assertTrue(any("達していません" in w for w in warnings))
+
+    def test_no_warning_when_all_rows_loaded(self):
+        _, warnings = self.load_connections("A,,,B\nC,,,D\n,,,\n", review_endline=3)
+
+        self.assertEqual(warnings, [])
 
 
 class TestFullCsvAuditHelpers(unittest.TestCase):

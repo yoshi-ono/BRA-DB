@@ -46,6 +46,11 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.17 (2026-11-14): 取り込み件数の警告と --replace 時のインポートログを修正（小野寺さん報告）
+        - Review End Line の範囲内で ID 空欄・空行を読み飛ばし、読み込み件数が
+          Review End Line から想定される件数を下回った場合に WARNING を出す
+          （該当シート行番号を表示）。CSV が Review End Line に届かない場合も警告する。
+        - --replace で bradb_import_log を削除しないよう変更（ログは常に追記）。
     v3.16 (2026-10-12): --replace で Circuit を削除せず更新するよう変更（小野寺さん提案）
         - Circuit は他プロジェクトから circuit_id で参照される共有語彙のため、文献と同じく
           --replace でも削除しない。従来は WholeBIF を入れ替えると、それを参照する
@@ -974,6 +979,53 @@ def _load_project_meta_csv(filepath: str) -> ProjectMeta:
     return meta
 
 
+def _format_row_numbers(rows: list, limit: int = 10) -> str:
+    shown = ", ".join(str(r) for r in rows[:limit])
+    return shown + (f" …（他{len(rows) - limit}行）" if len(rows) > limit else "")
+
+
+def _warn_skipped_rows(sheet: str, key_label: str, review_endline: Optional[int],
+                       n_loaded: int, rows_seen: int,
+                       blank_rows: list, incomplete_rows: list) -> None:
+    """Review End Line までの行を取り込めなかった場合に WARNING を出す。
+
+    blank_rows / incomplete_rows はシート上の行番号（1-indexed・ヘッダー込み）。
+    Review End Line 未指定時は末尾の空行・転記行が通常のため報告しない。
+    """
+    if not review_endline:
+        return
+    expected = review_endline - 1
+    if n_loaded >= expected:
+        return
+    logger.warning(
+        f"{sheet}シート: 読み込み件数 {n_loaded}件が Review End Line={review_endline} "
+        f"から想定される {expected}件より少なくなっています"
+    )
+    if incomplete_rows:
+        logger.warning(
+            f"{sheet}シート: {key_label}が空のため{len(incomplete_rows)}行を読み飛ばしました"
+            f"（シート行: {_format_row_numbers(incomplete_rows)}）"
+        )
+    if blank_rows:
+        logger.warning(
+            f"{sheet}シート: Review End Line の範囲内に空行が{len(blank_rows)}行あります"
+            f"（シート行: {_format_row_numbers(blank_rows)}）"
+        )
+    if rows_seen < expected:
+        logger.warning(
+            f"{sheet}シート: CSVのデータ行が{rows_seen}行（シート{rows_seen + 1}行目）で終わっており、"
+            f"Review End Line={review_endline} に達していません"
+        )
+
+
+def _classify_skipped_row(row: list, sheet_row_no: int,
+                          blank_rows: list, incomplete_rows: list) -> None:
+    if any((cell or "").strip() for cell in row):
+        incomplete_rows.append(sheet_row_no)
+    else:
+        blank_rows.append(sheet_row_no)
+
+
 def _load_references_csv(filepath: str, contributor: str, review_endline: Optional[int] = None) -> list:
     """
     Referencesシートを読み込みLiteratureDataのリストを返す。
@@ -985,6 +1037,8 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
     """
     max_data_rows = (review_endline - 1) if review_endline else None
     literatures = []
+    rows_seen = 0
+    blank_rows, incomplete_rows = [], []
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
         header = next(reader, None) or []
@@ -992,8 +1046,10 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
+            rows_seen += 1
             lit_id = _safe_get(row, col["literature_id"])
             if not lit_id:
+                _classify_skipped_row(row, i + 2, blank_rows, incomplete_rows)
                 continue
             literatures.append(LiteratureData(
                 literature_id=lit_id,
@@ -1013,6 +1069,8 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
         logger.info(f"Referencesシート: {len(literatures)}件 (Review End Line={review_endline})")
     else:
         logger.info(f"Referencesシート: {len(literatures)}件")
+    _warn_skipped_rows("References", "Literature ID", review_endline, len(literatures),
+                       rows_seen, blank_rows, incomplete_rows)
     return literatures
 
 
@@ -1046,6 +1104,8 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
     """
     max_data_rows = (review_endline - 1) if review_endline else None
     local_circuits = []
+    rows_seen = 0
+    blank_rows, incomplete_rows = [], []
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
         header = next(reader, None) or []
@@ -1053,8 +1113,10 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
+            rows_seen += 1
             circuit_id = _safe_get(row, col["circuit_id"])
             if not circuit_id:
+                _classify_skipped_row(row, i + 2, blank_rows, incomplete_rows)
                 continue
             # v3.0: Source of IDによる弾きを撤廃（原因①）。全回路を候補として読み込み、
             #       Local/BIF は後段の実在照合（classify_circuits）で決める。生値のまま保持。
@@ -1100,6 +1162,8 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
         logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件 (Review End Line={review_endline})")
     else:
         logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件")
+    _warn_skipped_rows("Circuits", "Circuit ID", review_endline, len(local_circuits),
+                       rows_seen, blank_rows, incomplete_rows)
     return local_circuits
 
 
@@ -1295,6 +1359,8 @@ def _load_connections_csv(filepath: str, contributor: str,
     """
     max_data_rows = (review_endline - 1) if review_endline else None
     connections = []
+    rows_seen = 0
+    blank_rows, incomplete_rows = [], []
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
         header = next(reader, None)
@@ -1302,9 +1368,11 @@ def _load_connections_csv(filepath: str, contributor: str,
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
+            rows_seen += 1
             sender   = _safe_get(row, col["sender"]).strip()
             receiver = _safe_get(row, col["receiver"]).strip()
             if not sender or not receiver:
+                _classify_skipped_row(row, i + 2, blank_rows, incomplete_rows)
                 continue
             comments = _safe_get(row, col["comments"]) or None
             connections.append(ConnectionData(
@@ -1329,6 +1397,8 @@ def _load_connections_csv(filepath: str, contributor: str,
             ))
     logger.info(f"Connectionsシート: {len(connections)}件"
                 + (f" (Review End Line={review_endline})" if review_endline else ""))
+    _warn_skipped_rows("Connections", "Sender / Receiver Circuit ID", review_endline,
+                       len(connections), rows_seen, blank_rows, incomplete_rows)
     return connections
 
 
@@ -1354,6 +1424,8 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
     nodes = []
     edges = []
     bif_circuit_ids_set = set()
+    rows_seen = 0
+    blank_rows, incomplete_rows = [], []
 
     with open(filepath, encoding="utf-8") as f:
         reader = csv.reader(f)
@@ -1362,8 +1434,11 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
         for i, row in enumerate(reader):
             if max_data_rows is not None and i >= max_data_rows:
                 break
+            rows_seen += 1
             node_id = _safe_get(row, col["node_id"])
             if not node_id:
+                # 前半(0-27)は Circuit 側の転記列のため、本体列のみで空行を判定する
+                _classify_skipped_row(row[FRG_BODY_START:], i + 2, blank_rows, incomplete_rows)
                 continue
 
             node_role = _detect_node_role(node_id)
@@ -1439,6 +1514,8 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
             f"FRGシート: nodes={len(nodes)}, edges={len(edges)}, "
             f"bif_circuits={len(bif_circuit_ids_set)}"
         )
+    _warn_skipped_rows("FRG", "Node ID", review_endline, len(nodes),
+                       rows_seen, blank_rows, incomplete_rows)
     return nodes, edges, list(bif_circuit_ids_set)
 
 
@@ -2446,7 +2523,8 @@ def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = Fals
       再取り込みが必要になっていた。
       削除して入れ直すのは、このプロジェクトに閉じたデータのみ:
         Connection（SQL行・PROJECTSエッジ）、FRG（BRANode・SQL行）、
-        このプロジェクトが張った HAS_SUBCIRCUIT、文献との対応、履歴・ログ。
+        このプロジェクトが張った HAS_SUBCIRCUIT、文献との対応、履歴。
+      bradb_import_log は削除せず、取り込みごとに追記する。
       プロジェクト行（bradb_projects）も削除せず更新し、project_key を維持する。
 
     シートから外れたCircuit（ID変更・削除）の扱い:
@@ -2517,7 +2595,8 @@ def replace_project_data(cur, bundle: "ProjectBundle", allow_shrink: bool = Fals
     """)
 
     # --- SQL層: このプロジェクトに閉じた子テーブル（Circuit・プロジェクト行は残す）---
-    for table in ("bradb_import_log", "bradb_bra_node_history", "bradb_project_literature",
+    # bradb_import_log は取り込みの履歴であり、--replace でも削除せず常に追記する。
+    for table in ("bradb_bra_node_history", "bradb_project_literature",
                   "bradb_connections", "bradb_bra_nodes"):
         cur.execute(f"DELETE FROM {table} WHERE project_key = %s", (project_key,))
 
