@@ -51,6 +51,8 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
           Review End Line から想定される件数を下回った場合に WARNING を出す
           （該当シート行番号を表示）。CSV が Review End Line に届かない場合も警告する。
         - --replace で bradb_import_log を削除しないよう変更（ログは常に追記）。
+        - bradb_import_log.notes の版数を実際の版（SCRIPT_VERSION）に合わせ、
+          --replace の有無とシートごとの読み込み件数・読み飛ばし件数を記録する。
     v3.17 (2026-11-08): 専用列を持たなかった入力列を列化（DDL v4.7）
         - FRG: Subnodes / Projected Circuits をシート上の順序のまま
           bradb_bra_nodes.subnodes / projected_circuits に保存する（エッジも従来どおり作成）。
@@ -509,6 +511,9 @@ NODE_ROLE_MAP = {
 # が縦に並んでいる。そのうちReviewEndLine表を見つけるためにヘッダー行のキーワードで照合する。
 PROJECT_META_SHEET_NAME_HEADER  = "Sheet Name"
 PROJECT_META_REVIEW_LINE_HEADER = "Review End Line"
+
+# 変更履歴（モジュール docstring）の最新版と合わせること。インポートログに記録する。
+SCRIPT_VERSION = "v3.18"
 PROJECT_META_SHEET_NAMES        = ("References", "Circuits", "Connections", "FRG")
 
 # =============================================================================
@@ -669,6 +674,8 @@ class ProjectBundle:
     edge_stats: dict = field(default_factory=dict)
     # v3.16: シート上にあるが他プロジェクトが定義済みのため書き換えないCircuit
     foreign_circuit_ids: set = field(default_factory=set)
+    # v3.17: シートごとの {"loaded": 件数, "skipped": 件数}（インポートログ用）
+    sheet_stats: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -731,6 +738,7 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
     Projectシートが存在しない、または Review End Line が読み取れない場合は警告を出して全行を読み込む。
     """
     logger.info(f"CSVディレクトリを読み込みます: {dirpath}/{project_id}_*.csv")
+    _SHEET_STATS.clear()
 
     meta_path = os.path.join(dirpath, f"{project_id}_Project.csv")
     ref_path  = os.path.join(dirpath, f"{project_id}_References.csv")
@@ -828,6 +836,7 @@ def load_from_csv_dir(dirpath: str, project_id: str, roi_circuit_id: str,
         local_circuits=local_circuits, connections=connections,
         literatures=literatures,
         sheet_headers=sheet_headers, sheet_meta_rows=sheet_meta_rows,
+        sheet_stats=dict(_SHEET_STATS),
     )
 
 
@@ -1014,14 +1023,20 @@ def _format_row_numbers(rows: list, limit: int = 10) -> str:
     return shown + (f" …（他{len(rows) - limit}行）" if len(rows) > limit else "")
 
 
-def _warn_skipped_rows(sheet: str, key_label: str, review_endline: Optional[int],
+# シートごとの読み込み件数・読み飛ばし件数（bradb_import_log.notes に記録する）。
+# load_from_csv_dir の開始時にクリアし、ProjectBundle.sheet_stats へ写す。
+_SHEET_STATS: dict = {}
+
+
+def _report_sheet_rows(sheet: str, key_label: str, review_endline: Optional[int],
                        n_loaded: int, rows_seen: int,
                        blank_rows: list, incomplete_rows: list) -> None:
-    """Review End Line までの行を取り込めなかった場合に WARNING を出す。
+    """シートの件数を記録し、Review End Line までの行を取り込めなかった場合に WARNING を出す。
 
     blank_rows / incomplete_rows はシート上の行番号（1-indexed・ヘッダー込み）。
-    Review End Line 未指定時は末尾の空行・転記行が通常のため報告しない。
+    Review End Line 未指定時は末尾の空行・転記行が通常のため警告しない。
     """
+    _SHEET_STATS[sheet] = {"loaded": n_loaded, "skipped": len(blank_rows) + len(incomplete_rows)}
     if not review_endline:
         return
     expected = review_endline - 1
@@ -1101,7 +1116,7 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
         logger.info(f"Referencesシート: {len(literatures)}件 (Review End Line={review_endline})")
     else:
         logger.info(f"Referencesシート: {len(literatures)}件")
-    _warn_skipped_rows("References", "Literature ID", review_endline, len(literatures),
+    _report_sheet_rows("References", "Literature ID", review_endline, len(literatures),
                        rows_seen, blank_rows, incomplete_rows)
     return literatures
 
@@ -1195,7 +1210,7 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
         logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件 (Review End Line={review_endline})")
     else:
         logger.info(f"Circuitsシート（ローカル定義）: {len(local_circuits)}件")
-    _warn_skipped_rows("Circuits", "Circuit ID", review_endline, len(local_circuits),
+    _report_sheet_rows("Circuits", "Circuit ID", review_endline, len(local_circuits),
                        rows_seen, blank_rows, incomplete_rows)
     return local_circuits
 
@@ -1431,7 +1446,7 @@ def _load_connections_csv(filepath: str, contributor: str,
             ))
     logger.info(f"Connectionsシート: {len(connections)}件"
                 + (f" (Review End Line={review_endline})" if review_endline else ""))
-    _warn_skipped_rows("Connections", "Sender / Receiver Circuit ID", review_endline,
+    _report_sheet_rows("Connections", "Sender / Receiver Circuit ID", review_endline,
                        len(connections), rows_seen, blank_rows, incomplete_rows)
     return connections
 
@@ -1554,7 +1569,7 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
             f"FRGシート: nodes={len(nodes)}, edges={len(edges)}, "
             f"bif_circuits={len(bif_circuit_ids_set)}"
         )
-    _warn_skipped_rows("FRG", "Node ID", review_endline, len(nodes),
+    _report_sheet_rows("FRG", "Node ID", review_endline, len(nodes),
                        rows_seen, blank_rows, incomplete_rows)
     return nodes, edges, list(bif_circuit_ids_set)
 
@@ -2533,8 +2548,29 @@ def write_history(cur, bundle: ProjectBundle, project_key: int) -> None:
 # 6. インポートログ記録
 # =============================================================================
 
+def _import_log_notes(bundle: ProjectBundle, replaced: bool) -> str:
+    """bradb_import_log.notes の文字列を組み立てる。
+
+    例: Imported via import_bra_project.py v3.17 (project_kind=bif, replace=yes)
+        at 2026-11-14T12:00:00; sheets: References loaded=12 skipped=0,
+        Circuits loaded=3517 skipped=1, Connections loaded=742 skipped=4
+    """
+    notes = (
+        f"Imported via import_bra_project.py {SCRIPT_VERSION} "
+        f"(project_kind={bundle.project.project_kind}, replace={'yes' if replaced else 'no'}) "
+        f"at {datetime.now().isoformat()}"
+    )
+    if bundle.sheet_stats:
+        notes += "; sheets: " + ", ".join(
+            f"{sheet} loaded={s['loaded']} skipped={s['skipped']}"
+            for sheet, s in bundle.sheet_stats.items()
+        )
+    return notes
+
+
 def write_import_log(cur, bundle: ProjectBundle, project_key: int,
-                     source_path: str, records_inserted: int) -> None:
+                     source_path: str, records_inserted: int,
+                     replaced: bool = False) -> None:
     cur.execute("""
         INSERT INTO bradb_import_log (
             project_key, import_type, agent,
@@ -2542,8 +2578,7 @@ def write_import_log(cur, bundle: ProjectBundle, project_key: int,
         ) VALUES (%s, 'manual', %s, %s, %s, 0, %s)
     """, (
         project_key, bundle.project.contributor, source_path, records_inserted,
-        f"Imported via import_bra_project.py v3.3 "
-        f"(project_kind={bundle.project.project_kind}) at {datetime.now().isoformat()}"
+        _import_log_notes(bundle, replaced),
     ))
     logger.info("import_log記録完了")
 
@@ -2987,7 +3022,8 @@ def import_project(args, db_config: dict) -> None:
                 write_history(cur, bundle, project_key)
                 write_import_log(cur, bundle, project_key,
                                  source_path=args.dir,
-                                 records_inserted=len(bundle.nodes))
+                                 records_inserted=len(bundle.nodes),
+                                 replaced=bool(getattr(args, "replace", False)))
                 if not check_integrity(cur, bundle.project.project_id, bundle):
                     raise RuntimeError("整合性チェック失敗のためROLLBACKします")
         logger.info(f"インポート完了: project_id={bundle.project.project_id}")
@@ -3004,7 +3040,7 @@ def import_project(args, db_config: dict) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="BRA-DB インポートスクリプト v3.1",
+        description=f"BRA-DB インポートスクリプト {SCRIPT_VERSION}",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用例1: BIFのみのプロジェクト（新皮質BIFの正本を登録する）

@@ -359,6 +359,25 @@ class TestImportProjectSwitchBehavior(ImportProjectTestCase):
                 mocks["replace"].assert_called_once_with(
                     cursor, bundle, allow_shrink=allow_shrink
                 )
+                self.assertIs(mocks["log"].call_args.kwargs["replaced"], True)
+
+    def test_import_log_notes_record_version_replace_and_sheet_counts(self):
+        bundle = self.make_bundle()
+        bundle.project.project_kind = "bif"
+        bundle.sheet_stats = {
+            "Circuits": {"loaded": 3517, "skipped": 1},
+            "Connections": {"loaded": 742, "skipped": 4},
+        }
+        cursor = MagicMock()
+
+        target.write_import_log(cursor, bundle, 7, source_path="/d",
+                                records_inserted=0, replaced=True)
+
+        notes = cursor.execute.call_args.args[1][-1]
+        self.assertIn(f"import_bra_project.py {target.SCRIPT_VERSION} ", notes)
+        self.assertIn("(project_kind=bif, replace=yes)", notes)
+        self.assertIn("sheets: Circuits loaded=3517 skipped=1, "
+                      "Connections loaded=742 skipped=4", notes)
 
     def test_successful_import_runs_all_write_stages(self):
         args = self.make_args(replace=False)
@@ -372,7 +391,8 @@ class TestImportProjectSwitchBehavior(ImportProjectTestCase):
         mocks["write_age"].assert_called_once_with(cursor, bundle)
         mocks["history"].assert_called_once_with(cursor, bundle, 101)
         mocks["log"].assert_called_once_with(
-            cursor, bundle, 101, source_path="/data/import", records_inserted=0
+            cursor, bundle, 101, source_path="/data/import", records_inserted=0,
+            replaced=False,
         )
         mocks["integrity"].assert_called_once_with(
             cursor, "TEST_PROJECT", bundle
@@ -441,6 +461,7 @@ class TestReviewEndLineWarnings(unittest.TestCase):
         self.assertTrue(any("2件" in w and "4件" in w for w in warnings))
         self.assertTrue(any("空行" in w and "シート行: 3" in w for w in warnings))
         self.assertTrue(any("読み飛ばしました" in w and "シート行: 4" in w for w in warnings))
+        self.assertEqual(target._SHEET_STATS["Connections"], {"loaded": 2, "skipped": 2})
 
     def test_csv_shorter_than_review_end_line_is_warned(self):
         _, warnings = self.load_connections("A,,,B\n", review_endline=4)

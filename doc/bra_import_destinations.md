@@ -334,9 +334,19 @@ BIFの場合は `approval_source` にプロジェクトID、`verified_at` にイ
 | `source_path` | `--dir` |
 | `records_inserted` | FRGノード件数 |
 | `records_skipped` | `0` |
-| `notes` | スクリプト版、`project_kind`、実行時刻 |
+| `notes` | スクリプト版、`project_kind`、`--replace` の有無、実行時刻、シートごとの読み込み件数・読み飛ばし件数 |
 
 `records_inserted` は全レコードの合計ではなく、FRGノード件数。
 したがって `project_kind=bif` ではCircuitやConnectionを投入していても `0` になる。
-なお、現行コードは `notes` にインポーター版を `v3.3` と記録するが、実ファイルの版は `v3.17`。
-ログの版数文字列は現行コード上の不整合である。
+
+`notes` の例:
+
+```
+Imported via import_bra_project.py v3.17 (project_kind=bif, replace=yes) at 2026-11-14T12:00:00.000000; sheets: References loaded=12 skipped=0, Circuits loaded=3517 skipped=1, Connections loaded=742 skipped=4
+```
+
+読み飛ばし件数は、読み取り範囲（Review End Line まで。指定がなければ全行）のうち、
+キー列（Literature ID / Circuit ID / Sender・Receiver Circuit ID / Node ID）が空のため
+取り込まなかった行数。読み込まなかったシート（`project_kind=bif` の FRG など）は記録しない。
+
+インポートログは `--replace` でも削除せず、取り込みごとに追記する。
