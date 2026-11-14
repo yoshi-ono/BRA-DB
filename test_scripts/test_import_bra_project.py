@@ -375,9 +375,9 @@ class TestImportProjectSwitchBehavior(ImportProjectTestCase):
 
         notes = cursor.execute.call_args.args[1][-1]
         self.assertIn(f"import_bra_project.py {target.SCRIPT_VERSION} ", notes)
-        self.assertIn("(project_kind=bif, replace=yes)", notes)
-        self.assertIn("sheets: Circuits loaded=3517 skipped=1, "
+        self.assertIn("(project_kind=bif, replace=yes); sheets: Circuits loaded=3517 skipped=1, "
                       "Connections loaded=742 skipped=4", notes)
+        self.assertNotRegex(notes, r"\d{4}-\d{2}-\d{2}T")
 
     def test_successful_import_runs_all_write_stages(self):
         args = self.make_args(replace=False)

@@ -2551,14 +2551,14 @@ def write_history(cur, bundle: ProjectBundle, project_key: int) -> None:
 def _import_log_notes(bundle: ProjectBundle, replaced: bool) -> str:
     """bradb_import_log.notes の文字列を組み立てる。
 
-    例: Imported via import_bra_project.py v3.17 (project_kind=bif, replace=yes)
-        at 2026-11-14T12:00:00; sheets: References loaded=12 skipped=0,
+    例: Imported via import_bra_project.py v3.18 (project_kind=bif, replace=yes);
+        sheets: References loaded=12 skipped=0,
         Circuits loaded=3517 skipped=1, Connections loaded=742 skipped=4
+    取り込み時刻は imported_at 列に記録されるため notes には含めない。
     """
     notes = (
         f"Imported via import_bra_project.py {SCRIPT_VERSION} "
-        f"(project_kind={bundle.project.project_kind}, replace={'yes' if replaced else 'no'}) "
-        f"at {datetime.now().isoformat()}"
+        f"(project_kind={bundle.project.project_kind}, replace={'yes' if replaced else 'no'})"
     )
     if bundle.sheet_stats:
         notes += "; sheets: " + ", ".join(

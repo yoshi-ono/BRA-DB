@@ -334,7 +334,7 @@ BIFの場合は `approval_source` にプロジェクトID、`verified_at` にイ
 | `source_path` | `--dir` |
 | `records_inserted` | FRGノード件数 |
 | `records_skipped` | `0` |
-| `notes` | スクリプト版、`project_kind`、`--replace` の有無、実行時刻、シートごとの読み込み件数・読み飛ばし件数 |
+| `notes` | スクリプト版、`project_kind`、`--replace` の有無、シートごとの読み込み件数・読み飛ばし件数 |
 
 `records_inserted` は全レコードの合計ではなく、FRGノード件数。
 したがって `project_kind=bif` ではCircuitやConnectionを投入していても `0` になる。
@@ -342,7 +342,7 @@ BIFの場合は `approval_source` にプロジェクトID、`verified_at` にイ
 `notes` の例:
 
 ```
-Imported via import_bra_project.py v3.17 (project_kind=bif, replace=yes) at 2026-11-14T12:00:00.000000; sheets: References loaded=12 skipped=0, Circuits loaded=3517 skipped=1, Connections loaded=742 skipped=4
+Imported via import_bra_project.py v3.18 (project_kind=bif, replace=yes); sheets: References loaded=12 skipped=0, Circuits loaded=3517 skipped=1, Connections loaded=742 skipped=4
 ```
 
 読み飛ばし件数は、読み取り範囲（Review End Line まで。指定がなければ全行）のうち、
