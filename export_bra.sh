@@ -90,6 +90,6 @@ python3 export_bra_nodes.py \
   --out ./export \
   --host localhost \
   --port 5432 \
-  --dbname bra_db_v4_6 \
+  --dbname bra_db_v4_7 \
   --user "$BRA_DB_USER" \
   --password "$BRA_DB_PASSWORD"

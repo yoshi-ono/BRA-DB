@@ -1,6 +1,6 @@
 # BRAシートのApache AGEインポート先一覧
 
-対象: `import_bra_project.py` v3.16 / BRA-DB DDL v4.6
+対象: `import_bra_project.py` v3.17 / BRA-DB DDL v4.7
 更新日: 2026-10-24
 
 SQL層のテーブル・カラムへの対応は

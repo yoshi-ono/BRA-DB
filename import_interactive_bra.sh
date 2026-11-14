@@ -19,14 +19,14 @@ case "$replace_answer" in
 esac
 
 python3 import_bra_project.py \
-  --dir ./import/bra \
+  --dir ./import/bra/TestData \
   --project_id YT25ITcAssociativeMemory \
   --roi_circuit_id "対象脳領域のCircuit ID" \
   --tlf "TLFの説明" \
   --contributor "Yoshimasa Tawatsuji" \
   --host localhost \
   --port 5432 \
-  --dbname bra_db_v4_6 \
+  --dbname bra_db_v4_7 \
   --user "$BRA_DB_USER" \
   --password "$BRA_DB_PASSWORD" \
   "${replace_option[@]}" \

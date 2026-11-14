@@ -2,11 +2,11 @@
 
 実行方法:
     source ../bra_db_profile.sh
-    python3 test_export_bra_nodes_db.py --dbname bra_db_v4_5
+    .venv_bra_db/bin/python test_scripts/test_export_bra_nodes_db.py --dbname bra_db_v4_6
 
 認証情報を引数で指定する場合:
-    python3 test_export_bra_nodes_db.py \
-        --dbname bra_db_v4_5 --user USER --password PASSWORD
+    .venv_bra_db/bin/python test_scripts/test_export_bra_nodes_db.py \
+        --dbname bra_db_v4_6 --user USER --password PASSWORD
 """
 
 import argparse
@@ -19,14 +19,22 @@ import subprocess
 import sys
 import time
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import export_bra_nodes as exporter
+import import_bra_project as importer
+
+
 EXPORT_SCRIPT = ROOT / "export_bra_nodes.py"
-FIXTURE_DIR = ROOT / "import"
+FIXTURE_DIR = ROOT / "import" / "bra"
 PROJECT_ID = "YT25ITcAssociativeMemory"
 SUBTREE_ROOT = "R.Associative-memory"
 FIXTURE_SHEETS = ("project", "references", "circuits", "connections", "frg")
@@ -38,6 +46,31 @@ BRA_SHEET_FILENAMES = {
     "frg": "FRG",
 }
 
+BRA_SHEET_INPUT_HEADERS = {
+    "references": [
+        "DOI", "BibTex", "Litterature type", "Alternative URL",
+        "Contributor", "Project ID",
+    ],
+    "circuits": [
+        "Circuit ID", "Source of ID", "Names", "DHBA: graph_order",
+        "Sub-Circuits", "Super Class", "Uniform", "Transmitter", "Modulation Type",
+        "Size", "Output Semantics (0)", "Physiological Data", "Comments",
+        "Contributor", "Project ID",
+    ],
+    "connections": [
+        "Sender Circuit ID (sCID)", "sCID relation", "Notation of sCID in Literature",
+        "Receiver Circuit ID (rCID)", "rCID relation", "Notation of rCID in Literature",
+        "Size", "Comments", "Reference ID", "Taxon", "Measurement method",
+        "Pointers on literature", "Pointers on figure", "In-depth literature",
+        "Contributor", "Project ID",
+    ],
+    "frg": [
+        "Node ID", "Subnodes", "Circuit ID", "Projected Circuits",
+        "Capability&Mechanism", "Implementation of Uniform Circuit",
+        "Requirements Realization by Interface", "Requirements", "Output Semantics",
+        "Comments",
+    ],
+}
 
 class IntegrationFailure(RuntimeError):
     """統合テストを開始できない場合のエラー。"""
@@ -140,12 +173,48 @@ def compare_values(expected, actual, path=""):
     return differences
 
 
+def normalize_bra_sheet_value(sheet, field, value, *, source=False):
+    value = value.strip()
+    if sheet == "circuits" and field == "Source of ID":
+        return importer._normalize_source_of_id(value) if source else value.lower()
+    if sheet == "circuits" and field == "Uniform":
+        return "1" if value.lower() in ("1", "1.0", "true", "yes") else "0"
+    if sheet == "circuits" and field == "DHBA: graph_order":
+        try:
+            return Decimal(value) if value else None
+        except InvalidOperation:
+            return None if source else value
+    if (sheet, field) in {
+        ("circuits", "Sub-Circuits"), ("frg", "Subnodes"), ("frg", "Projected Circuits")
+    }:
+        values = importer._split_enumerated(value)
+        return sorted(values) if field == "Projected Circuits" else values
+    if sheet == "frg" and field == "Capability&Mechanism":
+        return importer._split_capability_mechanism(value)
+    if sheet == "connections" and field in ("sCID relation", "rCID relation"):
+        return importer._normalize_relation(value)
+    if (sheet, field) in {
+        ("references", "DOI"), ("references", "Litterature type"),
+        ("references", "Alternative URL"), ("circuits", "Transmitter"),
+        ("circuits", "Modulation Type"), ("circuits", "Size"),
+        ("circuits", "Output Semantics (0)"), ("circuits", "Physiological Data"),
+        ("circuits", "Comments"), ("connections", "Notation of sCID in Literature"),
+        ("connections", "Notation of rCID in Literature"), ("connections", "Size"),
+        ("connections", "Reference ID"), ("connections", "Taxon"),
+        ("connections", "In-depth literature"),
+    }:
+        return importer._blank_if_placeholder(value) or ""
+    return value
+
+
 def compare_bra_sheets(expected_dir, actual_dir):
+    """原本の入力列と出力を比較し、数式列・元値を復元できない項目を除外する。"""
     project_suffix = BRA_SHEET_FILENAMES["project"]
     project_rows = read_csv(expected_dir / f"{PROJECT_ID}_{project_suffix}.csv")
     limits = review_end_lines(project_rows)
     differences = []
-    stats = {"sheets": 0, "cells": 0, "difference_count": 0}
+    stats = {"sheets": 0, "cells": 0, "skipped_unrecoverable_cells": 0,
+             "difference_count": 0}
     for sheet in FIXTURE_SHEETS:
         suffix = BRA_SHEET_FILENAMES[sheet]
         expected_path = expected_dir / f"{PROJECT_ID}_{suffix}.csv"
@@ -160,6 +229,28 @@ def compare_bra_sheets(expected_dir, actual_dir):
         expected = read_csv(expected_path)
         if sheet != "project":
             expected = expected[:limits[sheet]]
+            indices = exporter._sheet_input_indices(sheet, {"columns": expected[0]})
+            selected = []
+            if sheet == "references":
+                reference_id = next(
+                    (i for i, name in enumerate(expected[0])
+                     if name.strip().casefold() == "reference id"),
+                    None,
+                )
+                if reference_id is None:
+                    raise IntegrationFailure("ReferencesのReference IDヘッダーがありません")
+            for row in expected[1:]:
+                values = [row[i] if i is not None and i < len(row) else ""
+                          for i in indices]
+                if sheet == "references":
+                    include = reference_id < len(row) and row[reference_id].strip()
+                elif sheet == "connections":
+                    include = values[0].strip() and values[3].strip()
+                else:
+                    include = values[0].strip()
+                if include:
+                    selected.append(values)
+            expected = [BRA_SHEET_INPUT_HEADERS[sheet], *selected]
         actual = read_csv(actual_path)
         stats["sheets"] += 1
         for row_index in range(max(len(expected), len(actual))):
@@ -169,10 +260,26 @@ def compare_bra_sheets(expected_dir, actual_dir):
                 expected_cell = expected_row[column_index] if column_index < len(expected_row) else None
                 actual_cell = actual_row[column_index] if column_index < len(actual_row) else None
                 stats["cells"] += 1
-                if expected_cell != actual_cell:
-                    header = expected[0][column_index] if (
-                        expected and column_index < len(expected[0])
-                    ) else ""
+                header = expected[0][column_index] if (
+                    expected and column_index < len(expected[0])
+                ) else ""
+                if sheet != "project" and row_index > 0 and expected_cell is not None \
+                        and actual_cell is not None:
+                    # 空欄の Contributor は取り込み実行者で補われるため元に戻せない
+                    if sheet in ("circuits", "connections") \
+                            and header == "Contributor" and not expected_cell.strip():
+                        stats["skipped_unrecoverable_cells"] += 1
+                        continue
+                    if column_index < len(indices) and indices[column_index] is None:
+                        expected_value, actual_value = expected_cell, actual_cell
+                    else:
+                        expected_value = normalize_bra_sheet_value(
+                            sheet, header, expected_cell, source=True
+                        )
+                        actual_value = normalize_bra_sheet_value(sheet, header, actual_cell)
+                else:
+                    expected_value, actual_value = expected_cell, actual_cell
+                if expected_value != actual_value:
                     differences.append({
                         "sheet": sheet,
                         "row": row_index + 1,
@@ -314,7 +421,7 @@ def preflight(args):
     if python_path is None:
         raise IntegrationFailure(f"Python実行ファイルが見つかりません: {args.python}")
     for sheet in FIXTURE_SHEETS:
-        path = FIXTURE_DIR / f"{PROJECT_ID}_{sheet}.csv"
+        path = FIXTURE_DIR / f"{PROJECT_ID}_{BRA_SHEET_FILENAMES[sheet]}.csv"
         if not path.is_file():
             raise IntegrationFailure(f"比較用CSVがありません: {path}")
     try:

@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.16
+BRA-DB インポートスクリプト v3.17
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -51,6 +51,19 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
           Review End Line から想定される件数を下回った場合に WARNING を出す
           （該当シート行番号を表示）。CSV が Review End Line に届かない場合も警告する。
         - --replace で bradb_import_log を削除しないよう変更（ログは常に追記）。
+    v3.17 (2026-11-08): 専用列を持たなかった入力列を列化（DDL v4.7）
+        - FRG: Subnodes / Projected Circuits をシート上の順序のまま
+          bradb_bra_nodes.subnodes / projected_circuits に保存する（エッジも従来どおり作成）。
+        - FRG: Capability&Mechanism の原文を capability_mechanism に保存する
+          （capability / mechanism への分割も従来どおり）。符号化スキーム部も失わない。
+        - FRG: Implementation of Uniform Circuit / Requirements Realization by Interface を
+          extra から専用列へ移す。
+        - Connections: Project ID を extra から bradb_connections.sheet_project_id へ移す。
+        - References: Contributor / Project ID を bradb_literature.sheet_contributor /
+          sheet_project_id に保存する。従来シートの値は捨てていた
+          （contributor は従来どおり取り込み実行者）。
+        - Circuits: Super Class の原文を bradb_local_circuits.super_class に、
+          Project ID を sheet_project_id に保存する。従来はどちらも捨てていた。
     v3.16 (2026-10-12): --replace で Circuit を削除せず更新するよう変更（小野寺さん提案）
         - Circuit は他プロジェクトから circuit_id で参照される共有語彙のため、文献と同じく
           --replace でも削除しない。従来は WholeBIF を入れ替えると、それを参照する
@@ -346,12 +359,14 @@ CON_COLUMN_MATCHERS = [
     ("pointers_fig",  ("pointers on figure",)),
     ("in_depth",      ("in-depth literature", "in depth literature")),
     ("contributor",   ("contributor",)),
+    ("project_id",    ("project id",)),
 ]
 CON_FALLBACK = {
     "sender": 0, "s_relation": 1, "s_notation": 2,
     "receiver": 3, "r_relation": 4, "r_notation": 5,
     "size": 6, "comments": 7, "reference_id": 8, "taxon": 9, "measurement": 10,
     "pointers_lit": 11, "pointers_fig": 12, "in_depth": 13, "contributor": 30,
+    "project_id": 31,
 }
 
 # --- Circuits（実テンプレート 29列）---
@@ -421,6 +436,8 @@ FRG_COLUMN_MATCHERS = [
     ("interface",        ("interface",)),
     ("implementation",   ("implementation",)),
     ("capability",       ("capability&mechanism", "capability & mechanism")),
+    ("implementation_of_uniform_circuit", ("implementation of uniform circuit",)),
+    ("requirements_realization_by_interface", ("requirements realization by interface",)),
     ("requirements",     ("requirements",)),
     ("output_semantics", ("output semantics",)),
     ("comments",         ("comments",)),
@@ -428,7 +445,9 @@ FRG_COLUMN_MATCHERS = [
 FRG_FALLBACK = {
     "node_id": 28, "subnodes": 29, "circuit_id": 30, "projected": 31,
     "region_category": 49, "interface": 50, "implementation": 51,
-    "capability": 52, "requirements": 60, "output_semantics": 62, "comments": 64,
+    "capability": 52, "implementation_of_uniform_circuit": 54,
+    "requirements_realization_by_interface": 58,
+    "requirements": 60, "output_semantics": 62, "comments": 64,
 }
 
 VALID_RELATION_SYMBOLS = {"=", "<", ">"}
@@ -531,6 +550,12 @@ class BRANode:
     region_category: Optional[str] = None   # ROI / inROI / outROI / Input / Output / Input/Output
     comments: Optional[str] = None          # BM(65)列
     circuit_id: Optional[str] = None        # AE(31) U.ノードが参照するCircuit
+    # v3.17: 専用列を持たなかった入力列
+    subnodes: Optional[list] = None              # Subnodes（シート上の順序）
+    projected_circuits: Optional[list] = None    # Projected Circuits（シート上の順序）
+    capability_mechanism: Optional[str] = None   # Capability&Mechanism の原文
+    implementation_of_uniform_circuit: Optional[str] = None
+    requirements_realization_by_interface: Optional[str] = None
     extra: Optional[dict] = None            # 解釈しない列（列名→値）
     source_row_no: Optional[int] = None
 
@@ -564,7 +589,8 @@ class LocalCircuitData:
     output_semantics_0: Optional[str] = None
     physiological_data: Optional[str] = None
     comments: Optional[str] = None
-    super_class: Optional[list] = None           # Super Class（テンプレート実列・エラー124）
+    super_class: Optional[str] = None            # Super Class の原文（v3.17で保存開始）
+    sheet_project_id: Optional[str] = None       # v3.17: シートの Project ID 列
     extra: Optional[dict] = None                 # 解釈しない列（列名→値）
     source_row_no: Optional[int] = None
     region: Optional[str] = None                 # 所属領野（例: A8m_L）
@@ -601,6 +627,7 @@ class ConnectionData:
     comments: Optional[str] = None
     derived_flow: Optional[str] = None           # commentsから導出（Feedforward/Feedback）
     contributor: Optional[str] = None
+    sheet_project_id: Optional[str] = None       # v3.17: シートの Project ID 列
     approval_status: str = "unverified"
     approval_source: Optional[str] = None
     verified_at: Optional[str] = None
@@ -619,6 +646,9 @@ class LiteratureData:
     title: Optional[str] = None
     authors: Optional[str] = None
     journal_name: Optional[str] = None
+    # v3.17: シートの Contributor / Project ID 列（contributor は取り込み実行者）
+    sheet_contributor: Optional[str] = None
+    sheet_project_id: Optional[str] = None
     extra: Optional[dict] = None             # 解釈しない列（列名→値）
     source_row_no: Optional[int] = None
 
@@ -1062,6 +1092,8 @@ def _load_references_csv(filepath: str, contributor: str, review_endline: Option
                 authors=_blank_if_placeholder(_safe_get(row, col["authors"])),
                 journal_name=_blank_if_placeholder(_safe_get(row, col["journal_name"])),
                 contributor=contributor,
+                sheet_contributor=_safe_get(row, col["contributor"]) or None,
+                sheet_project_id=_safe_get(row, col["project_id"]) or None,
                 extra=_extra_from_row(row, header, set(col.values())),
                 source_row_no=i + 1,
             ))
@@ -1154,7 +1186,8 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
                 output_semantics_0=_blank_if_placeholder(_safe_get(row, col["output_semantics_0"])),
                 physiological_data=_blank_if_placeholder(_safe_get(row, col["physiological_data"])),
                 comments=_blank_if_placeholder(_safe_get(row, col["comments"])),
-                super_class=_split_enumerated(_safe_get(row, col["super_class"], "")) or None,
+                super_class=_safe_get(row, col["super_class"]) or None,
+                sheet_project_id=_safe_get(row, col["project_id"]) or None,
                 sub_circuit_ids=sub_circuit_ids,
                 contributor=_safe_get(row, col["contributor"]) or None,
             ))
@@ -1394,6 +1427,7 @@ def _load_connections_csv(filepath: str, contributor: str,
                 comments=comments,
                 derived_flow=_derive_flow(comments),
                 contributor=_safe_get(row, col["contributor"]) or contributor,
+                sheet_project_id=_safe_get(row, col["project_id"]) or None,
             ))
     logger.info(f"Connectionsシート: {len(connections)}件"
                 + (f" (Review End Line={review_endline})" if review_endline else ""))
@@ -1442,9 +1476,10 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
                 continue
 
             node_role = _detect_node_role(node_id)
-            capability, mechanism = _split_capability_mechanism(
-                _safe_get(row, col["capability"], "")
-            )
+            capability_mechanism = _safe_get(row, col["capability"], "")
+            capability, mechanism = _split_capability_mechanism(capability_mechanism)
+            subnode_ids = _split_enumerated(_safe_get(row, col["subnodes"], ""))
+            projected_ids = _split_enumerated(_safe_get(row, col["projected"], ""))
 
             nodes.append(BRANode(
                 node_id=node_id,
@@ -1464,13 +1499,19 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
                 region_category=_normalize_region_category(_safe_get(row, col["region_category"])),
                 comments=_safe_get(row, col["comments"]) or None,
                 circuit_id=_safe_get(row, col["circuit_id"]) or None,
+                subnodes=subnode_ids or None,
+                projected_circuits=projected_ids or None,
+                capability_mechanism=capability_mechanism or None,
+                implementation_of_uniform_circuit=(
+                    _safe_get(row, col["implementation_of_uniform_circuit"]) or None),
+                requirements_realization_by_interface=(
+                    _safe_get(row, col["requirements_realization_by_interface"]) or None),
                 extra=_extra_from_row(row, header, set(col.values())),
                 source_row_no=i + 1,
             ))
 
             # SUBNODEエッジ（AD列: Subnodes）
-            subnodes_str = _safe_get(row, col["subnodes"], "")
-            for order_idx, sub_id in enumerate(_split_enumerated(subnodes_str)):
+            for order_idx, sub_id in enumerate(subnode_ids):
                 edges.append(BRAEdge(
                     edge_type="SUBNODE",
                     from_node_id=node_id,
@@ -1496,8 +1537,7 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
                 )
 
             # PROJECTS_TOエッジ（AF列: Projected Circuits）
-            projected_str = _safe_get(row, col["projected"], "")
-            for target_id in _split_enumerated(projected_str):
+            for target_id in projected_ids:
                 edges.append(BRAEdge(
                     edge_type="PROJECTS_TO",
                     from_node_id=node_id,
@@ -1892,9 +1932,10 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 is_uniform, transmitter, modulation_type, sub_circuit_ids, contributor,
                 region, layer, approval_status, approval_source, verified_at,
                 origin_project_key, extra, source_row_no,
-                size, output_semantics_0, physiological_data, comments
+                size, output_semantics_0, physiological_data, comments,
+                super_class, sheet_project_id
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      %s, %s, %s, %s)
+                      %s, %s, %s, %s, %s, %s)
             ON CONFLICT (circuit_id) DO UPDATE SET
                 circuit_kind       = EXCLUDED.circuit_kind,
                 source_of_id       = EXCLUDED.source_of_id,
@@ -1917,6 +1958,8 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 output_semantics_0 = EXCLUDED.output_semantics_0,
                 physiological_data = EXCLUDED.physiological_data,
                 comments           = EXCLUDED.comments,
+                super_class        = EXCLUDED.super_class,
+                sheet_project_id   = EXCLUDED.sheet_project_id,
                 updated_at         = NOW()
             WHERE bradb_local_circuits.origin_project_key IS NULL
                OR bradb_local_circuits.origin_project_key = EXCLUDED.origin_project_key
@@ -1930,6 +1973,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             json.dumps(lc.extra, ensure_ascii=False) if lc.extra else None,
             lc.source_row_no,
             lc.size, lc.output_semantics_0, lc.physiological_data, lc.comments,
+            lc.super_class, lc.sheet_project_id,
         ))
         row = cur.fetchone()
         if row is None:
@@ -1955,8 +1999,9 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
         cur.execute("""
             INSERT INTO bradb_literature (
                 literature_id, doi, url, literature_type, bibtex, contributor,
-                title, authors, journal_name, extra, source_row_no
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                title, authors, journal_name, extra, source_row_no,
+                sheet_contributor, sheet_project_id
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (literature_id) DO UPDATE SET
                 doi             = EXCLUDED.doi,
                 url             = EXCLUDED.url,
@@ -1968,6 +2013,8 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 contributor     = EXCLUDED.contributor,
                 extra           = EXCLUDED.extra,
                 source_row_no   = EXCLUDED.source_row_no,
+                sheet_contributor = EXCLUDED.sheet_contributor,
+                sheet_project_id  = EXCLUDED.sheet_project_id,
                 updated_at      = NOW()
             RETURNING (xmax = 0) AS was_inserted
         """, (
@@ -1976,6 +2023,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             lit.title, lit.authors, lit.journal_name,
             json.dumps(lit.extra, ensure_ascii=False) if lit.extra else None,
             lit.source_row_no,
+            lit.sheet_contributor, lit.sheet_project_id,
         ))
         row = cur.fetchone()
         if row and row["was_inserted"]:
@@ -1998,8 +2046,11 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 project_key, node_id, source_row_no, node_role,
                 capability, requirements, output_semantics, interface,
                 implementation, mechanism, region_category, circuit_id, comments,
+                subnodes, projected_circuits, capability_mechanism,
+                implementation_of_uniform_circuit, requirements_realization_by_interface,
                 extra, contributor
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                      %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (project_key, node_id) DO UPDATE SET
                 source_row_no    = EXCLUDED.source_row_no,
                 node_role        = EXCLUDED.node_role,
@@ -2012,6 +2063,13 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 region_category  = EXCLUDED.region_category,
                 circuit_id       = EXCLUDED.circuit_id,
                 comments         = EXCLUDED.comments,
+                subnodes         = EXCLUDED.subnodes,
+                projected_circuits   = EXCLUDED.projected_circuits,
+                capability_mechanism = EXCLUDED.capability_mechanism,
+                implementation_of_uniform_circuit =
+                    EXCLUDED.implementation_of_uniform_circuit,
+                requirements_realization_by_interface =
+                    EXCLUDED.requirements_realization_by_interface,
                 extra            = EXCLUDED.extra,
                 current_version  = bradb_bra_nodes.current_version + 1,
                 updated_at       = NOW()
@@ -2019,6 +2077,11 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             project_key, nd.node_id, nd.source_row_no, nd.node_role,
             nd.capability, nd.requirements, nd.output_semantics, nd.interface,
             nd.implementation, nd.mechanism, nd.region_category, nd.circuit_id, nd.comments,
+            json.dumps(nd.subnodes, ensure_ascii=False) if nd.subnodes else None,
+            json.dumps(nd.projected_circuits, ensure_ascii=False)
+            if nd.projected_circuits else None,
+            nd.capability_mechanism,
+            nd.implementation_of_uniform_circuit, nd.requirements_realization_by_interface,
             json.dumps(nd.extra, ensure_ascii=False) if nd.extra else None,
             p.contributor,
         ))
@@ -2038,9 +2101,10 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
                 reference_id, taxon, measurement_method,
                 pointers_on_literature, pointers_on_figure, in_depth_literature,
                 size, comments, derived_flow,
-                approval_status, approval_source, verified_at, contributor, extra
+                approval_status, approval_source, verified_at, contributor,
+                sheet_project_id, extra
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                      %s, %s, %s, %s, %s, %s, %s, %s)
+                      %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING connection_key
         """, (
             project_key, cn.source_row_no,
@@ -2052,6 +2116,7 @@ def write_to_sql(cur, bundle: ProjectBundle) -> int:
             cn.size, cn.comments, cn.derived_flow,
             cn.approval_status, cn.approval_source, cn.verified_at,
             cn.contributor or p.contributor,
+            cn.sheet_project_id,
             json.dumps(cn.extra, ensure_ascii=False) if cn.extra else None,
         ))
         cn.connection_key = cur.fetchone()["connection_key"]

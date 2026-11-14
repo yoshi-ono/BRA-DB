@@ -1,4 +1,4 @@
-# BRA-DB v4.6 ER図
+# BRA-DB v4.7 ER図
 
 ## SQLテーブル
 
@@ -49,6 +49,11 @@ erDiagram
         timestamp created_at
         timestamp updated_at
         text mechanism
+        jsonb subnodes
+        jsonb projected_circuits
+        text capability_mechanism
+        text implementation_of_uniform_circuit
+        text requirements_realization_by_interface
     }
 
     bradb_bra_node_history {
@@ -96,6 +101,8 @@ erDiagram
         int origin_project_key FK
         jsonb extra
         int source_row_no
+        text super_class
+        text sheet_project_id
     }
 
     bradb_connections {
@@ -124,6 +131,7 @@ erDiagram
         timestamp created_at
         timestamp updated_at
         jsonb extra
+        text sheet_project_id
     }
 
     bradb_import_log {
@@ -155,6 +163,8 @@ erDiagram
         timestamp updated_at
         jsonb extra
         int source_row_no
+        text sheet_contributor
+        text sheet_project_id
     }
 
     bradb_project_literature {

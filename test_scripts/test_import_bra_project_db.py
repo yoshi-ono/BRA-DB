@@ -617,6 +617,8 @@ def audit_csv_to_sql(args, fixture_dir):
         "Litterature type": lambda value, row: ("literature_type", value.strip()),
         "BibTex": lambda value, row: ("bibtex", value.strip()),
         "BibTex ": lambda value, row: ("bibtex", value.strip()),
+        "Contributor": lambda value, row: ("sheet_contributor", value.strip()),
+        "Project ID": lambda value, row: ("sheet_project_id", value.strip()),
     }
     _audit_tabular_sheet(
         "references", sheets["references"], references, references_map,
@@ -636,12 +638,12 @@ def audit_csv_to_sql(args, fixture_dir):
         ),
         "Transmitter": lambda value, row: ("transmitter", value.strip()),
         "Modulation Type": lambda value, row: ("modulation_type", value.strip()),
+        "Super Class": lambda value, row: ("super_class", value.strip()),
         "Contributor": lambda value, row: ("contributor", value.strip()),
-        "Project ID": lambda value, row: ("__project_id__", PROJECT_ID),
+        "Project ID": lambda value, row: ("sheet_project_id", value.strip()),
     }
     for row in circuits:
         row["sub_circuit_ids"] = _json_value(row.get("sub_circuit_ids"))
-        row["__project_id__"] = PROJECT_ID
         if row.get("graph_order") is not None:
             row["graph_order"] = float(row["graph_order"])
     _audit_tabular_sheet(
@@ -677,6 +679,7 @@ def audit_csv_to_sql(args, fixture_dir):
             "in_depth_literature", _connection_value(value, placeholder=True)
         ),
         "Contributor": lambda value, row: ("contributor", value.strip()),
+        "Project ID": lambda value, row: ("sheet_project_id", value.strip()),
     }
     _audit_tabular_sheet(
         "connections", sheets["connections"], connections, connections_map,
@@ -695,24 +698,30 @@ def audit_csv_to_sql(args, fixture_dir):
 
     frg_map = {
         "Node ID": lambda value, row: ("node_id", value.strip()),
+        "Subnodes": lambda value, row: ("subnodes", _edge_targets(value)),
         "Circuit ID": lambda value, row: ("circuit_id", value.strip()),
-        "Projected Circuits": lambda value, row: ("interface", value.strip()),
+        "Projected Circuits": lambda value, row: ("projected_circuits", _edge_targets(value)),
         "Capability&Mechanism": capability,
+        "Implementation of Uniform Circuit": lambda value, row: (
+            "implementation_of_uniform_circuit", value.strip()
+        ),
+        "Requirements Realization by Interface": lambda value, row: (
+            "requirements_realization_by_interface", value.strip()
+        ),
         "Requirements": lambda value, row: ("requirements", value.strip()),
         "Output Semantics": lambda value, row: ("output_semantics", value.strip()),
         "Comments": lambda value, row: ("comments", value.strip()),
     }
+    for row in nodes:
+        row["subnodes"] = _json_value(row.get("subnodes"))
+        row["projected_circuits"] = _json_value(row.get("projected_circuits"))
     # FRGには同名のNode ID/Circuit IDが前半にもあるため、解釈対象の列だけを正規列扱いする。
     frg_header = sheets["frg"][0]
-    mapped_by_index = {28, 29, 30, 31, 52, 60, 62, 64}
-    frg_mapped = {}
-    for index in mapped_by_index:
-        if index == 29:
-            frg_mapped[(index, frg_header[index].strip())] = (
-                lambda value, row: ("__AGE__", None)
-            )
-        else:
-            frg_mapped[(index, frg_header[index].strip())] = frg_map[frg_header[index].strip()]
+    mapped_by_index = {28, 29, 30, 31, 52, 54, 58, 60, 62, 64}
+    frg_mapped = {
+        (index, frg_header[index].strip()): frg_map[frg_header[index].strip()]
+        for index in mapped_by_index
+    }
     original_header = sheets["frg"][0]
     synthetic_header = [
         f"__mapped_{index}__{name}" if (index, name.strip()) in frg_mapped else name
