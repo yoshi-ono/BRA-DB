@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.17
+BRA-DB インポートスクリプト v3.18
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,7 +46,7 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
-    v3.17 (2026-11-14): 取り込み件数の警告と --replace 時のインポートログを修正（小野寺さん報告）
+    v3.18 (2026-11-14): 取り込み件数の警告と --replace 時のインポートログを修正（小野寺さん報告）
         - Review End Line の範囲内で ID 空欄・空行を読み飛ばし、読み込み件数が
           Review End Line から想定される件数を下回った場合に WARNING を出す
           （該当シート行番号を表示）。CSV が Review End Line に届かない場合も警告する。
