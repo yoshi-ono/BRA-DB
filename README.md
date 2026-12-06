@@ -29,6 +29,20 @@ psql -X -v ON_ERROR_STOP=1 -d bra_db_v4_7 \
 
 既存 DB を更新する場合は、先にバックアップを取り、現在のスキーマバージョンから先のマイグレーションだけを順番に適用してください。
 
+### 復元後の Apache AGE グラフ OID の確認
+
+対象 DB で [確認 SQL](./SQL/check_graph_oid.sql) を実行すると、`bradb_graph` の現在のスキーマ OID と Apache AGE のグラフ・ラベルに登録された OID を比較できます。データや制約は変更しません。
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -d bra_db_v4_7 -f SQL/check_graph_oid.sql
+```
+
+- `OK`: OID の修正は不要です。
+- `OID_MISMATCH`: グラフまたはラベルの OID が現在のスキーマ OID と異なります。修正が必要です。
+- `CHECK_REQUIRED`: グラフ・スキーマの欠落、`stored_namespace_oid` の不一致、ラベルが 0 件、または対応する実テーブルが不明なラベル（`unmapped_label_count`）があります。先に原因を調べてください。
+
+[更新 SQL](./DDL/update_graph_oid.sql) は旧 OID `20214` を固定で使用し、ラベルの更新先をグラフ名で絞っていません。`OID_MISMATCH` が出てもそのまま実行せず、対象グラフと新旧の OID を確認してください。
+
 ## インポートスクリプト
 
 BRA データ（Google スプレッドシート形式）のシートを CSV に出力し、`<project_id>_Project.csv`、`<project_id>_References.csv`、`<project_id>_Circuits.csv`、`<project_id>_Connections.csv`、`<project_id>_FRG.csv` の形式で同じディレクトリに置きます。読み取り範囲は Project シートの `Review End Line` で指定できます。
