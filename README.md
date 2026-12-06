@@ -29,9 +29,9 @@ psql -X -v ON_ERROR_STOP=1 -d bra_db_v4_7 \
 
 既存 DB を更新する場合は、先にバックアップを取り、現在のスキーマバージョンから先のマイグレーションだけを順番に適用してください。
 
-## インポート
+## インポートスクリプト
 
-BRA データのシートを CSV に出力し、`<project_id>_Project.csv`、`<project_id>_References.csv`、`<project_id>_Circuits.csv`、`<project_id>_Connections.csv`、`<project_id>_FRG.csv` の形式で同じディレクトリに置きます。読み取り範囲は Project シートの `Review End Line` で指定できます。
+BRA データ（Google スプレッドシート形式）のシートを CSV に出力し、`<project_id>_Project.csv`、`<project_id>_References.csv`、`<project_id>_Circuits.csv`、`<project_id>_Connections.csv`、`<project_id>_FRG.csv` の形式で同じディレクトリに置きます。読み取り範囲は Project シートの `Review End Line` で指定できます。
 
 次の例では、`BRA_DB_USER` と `BRA_DB_PASSWORD` を事前にシェルで設定し、入力パスやプロジェクト情報を実データに合わせて変更してください。認証情報はリポジトリに保存しないでください。
 
@@ -50,7 +50,7 @@ python import_bra_project.py \
 - BIF のみ（WholeBIF を含む）は `--project_kind bif` を指定します。`--tlf` は省略でき、FRG シートは読み込みません。BRA が参照する BIF の正本は先に登録してください。
 - 既存の `project_id` を入れ直す場合は `--replace` を指定します。Circuit または Connection の件数が減る場合は、意図した減少であることを確認したうえで `--allow_shrink` を追加してください。
 
-## エクスポート
+## エクスポートスクリプト
 
 プロジェクト単位で CSV・JSON・BRA シート形式を出力できます。次は BRA シート形式の例です。
 
@@ -63,9 +63,13 @@ python export_bra_nodes.py \
 
 - 全プロジェクトは `--all`、FRG の部分木は `--project_id` と `--subtree_root` で指定します。
 - プロジェクトやノードの一覧には `--list projects` または `--list nodes` を指定します。ファイルを出力せず完備性だけを確認するには、エクスポート時に `--verify_only` を追加します。
-- `bra_sheets` のデータシートには数式列が含まれません。再取り込みする場合は、元の数式付きシートへ列名で対応させて転記し、再計算後にシート全体を CSV に出力してください。
+- `bra_sheets` のデータシート出力には数式列が含まれません。BRA Data Converter を使用して、元の数式付き Google スプレッドシート形式に変換してください。
 
-対話操作には [BRA](./import_interactive_bra.sh)・[BIF](./import_interactive_bif.sh)・[WholeBIF](./import_interactive_wholebif.sh) の取り込みスクリプトと、[エクスポートスクリプト](./export_bra.sh)があります。いずれもリポジトリのルートから実行し、親ディレクトリの `bra_db_profile.sh` を読み込みます。取り込み用スクリプトの入力パスやプロジェクト情報は固定なので、実行前に確認してください。CLI の全オプションは `python import_bra_project.py --help` と `python export_bra_nodes.py --help` で確認できます。
+## 対話操作のシェルスクリプト
+
+対話操作のシェルスクリプトには [BRA](./import_interactive_bra.sh)・[BIF](./import_interactive_bif.sh)・[WholeBIF](./import_interactive_wholebif.sh) のインポートスクリプト用と、[エクスポートスクリプト](./export_bra.sh)用があります。いずれもリポジトリのルートから実行し、親ディレクトリの `bra_db_profile.sh` を読み込みます。スクリプトの入力パスやプロジェクト情報は固定なので、実行前に確認・変更してください。
+
+CLI の全オプションは `python import_bra_project.py --help` と `python export_bra_nodes.py --help` で確認できます。
 
 ## 関連資料
 
