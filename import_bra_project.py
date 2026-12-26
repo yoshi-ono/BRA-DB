@@ -1,6 +1,6 @@
 """
 import_bra_project.py
-BRA-DB インポートスクリプト v3.18
+BRA-DB インポートスクリプト v3.19
 
 概要:
     BRAシートデータ（5枚のCSV/TSV）を読み込み、
@@ -46,6 +46,11 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         --dbname bradb --user onodera --password xxxxxxxx
 
 変更履歴:
+    v3.19 (2026-12-26): CircuitsのSource of IDにHOMBAを追加し、アトラス・オントロジーの
+        出所コードは大文字に統一する。空欄や未対応値（reference を含む）があれば取り込みを中止する。
+        FRGのNode IDに未対応の接頭辞がある場合も取り込みを中止する。
+        角括弧付き文献引用とConnectionsのTaxonの
+        (No description) はそのまま保持する（DDL v4.8）。
     v3.18 (2026-11-14): 取り込み件数の警告と --replace 時のインポートログを修正（小野寺さん報告）
         - Review End Line の範囲内で ID 空欄・空行を読み飛ばし、読み込み件数が
           Review End Line から想定される件数を下回った場合に WARNING を出す
@@ -394,7 +399,7 @@ CIR_COLUMN_MATCHERS = [
     ("project_id",        ("project id",)),
 ]
 CIR_FALLBACK = {
-    "circuit_id": 0, "source_of_id": 1, "names": 2, "graph_order": 3,
+    "circuit_id": 0, "names": 2, "graph_order": 3,
     "sub_circuits": 18, "super_class": 19, "uniform": 20, "transmitter": 21,
     "modulation_type": 22, "size": 23, "output_semantics_0": 24,
     "physiological_data": 25, "comments": 26, "contributor": 27, "project_id": 28,
@@ -513,7 +518,7 @@ PROJECT_META_SHEET_NAME_HEADER  = "Sheet Name"
 PROJECT_META_REVIEW_LINE_HEADER = "Review End Line"
 
 # 変更履歴（モジュール docstring）の最新版と合わせること。インポートログに記録する。
-SCRIPT_VERSION = "v3.18"
+SCRIPT_VERSION = "v3.19"
 PROJECT_META_SHEET_NAMES        = ("References", "Circuits", "Connections", "FRG")
 
 # =============================================================================
@@ -579,7 +584,7 @@ class BRAEdge:
 class LocalCircuitData:
     """Circuit定義（Circuitsシート由来・全件）。Local/BIFの分類は実在照合で後段決定する。"""
     circuit_id: str
-    source_of_id: str                       # 生値（citation [...] 等）。SQL格納時にenumへ正規化
+    source_of_id: str                       # オントロジー識別子は大文字、文献引用 [...] は原文
     names: Optional[str] = None
     graph_order: Optional[float] = None
     is_uniform: bool = False
@@ -1165,9 +1170,11 @@ def _load_circuits_csv(filepath: str, project_id: str, review_endline: Optional[
             if not circuit_id:
                 _classify_skipped_row(row, i + 2, blank_rows, incomplete_rows)
                 continue
-            # v3.0: Source of IDによる弾きを撤廃（原因①）。全回路を候補として読み込み、
-            #       Local/BIF は後段の実在照合（classify_circuits）で決める。生値のまま保持。
-            source_of_id = _safe_get(row, col["source_of_id"], "").strip()
+            # Local/BIF は Source of ID ではなく後段の実在照合で決める。
+            source_of_id = _normalize_source_of_id(
+                _safe_get(row, col["source_of_id"]),
+                location=f"Circuitsシート {i + 2}行目 (Circuit ID={circuit_id}) の Source of ID",
+            )
 
             uniform_val = _safe_get(row, col["uniform"], "").lower()
             is_uniform = uniform_val in ("1", "1.0", "true", "yes")
@@ -1225,9 +1232,11 @@ def _normalize_relation(raw: str) -> Optional[str]:
 _PLACEHOLDER_VALUES = {"(no description)", "n/a", "na", "-", "#error: reference id"}
 
 
-def _blank_if_placeholder(raw: str) -> Optional[str]:
+def _blank_if_placeholder(raw: str, *, keep_no_description: bool = False) -> Optional[str]:
     """'(No description)' 等のプレースホルダ文字列を None に正規化する。"""
     s = (raw or "").strip()
+    if keep_no_description and s.lower() == "(no description)":
+        return s
     if not s or s.lower() in _PLACEHOLDER_VALUES:
         return None
     return s
@@ -1296,18 +1305,22 @@ def _flush_warnings(stage: str) -> None:
 
 
 def _resolve_columns(header: list, matchers: list, fallback: dict,
-                     sheet: str, start_at: int = 0, log_keys: tuple = ()) -> dict:
+                     sheet: str, start_at: int = 0, log_keys: tuple = (),
+                     *, required: Optional[dict[str, str]] = None) -> dict:
     """（v3.13）同一シート・同一ヘッダーの再解決はキャッシュを返し、ログを重複させない。"""
     key = (sheet, tuple(header or ()))
     if key in _RESOLVE_CACHE:
         return dict(_RESOLVE_CACHE[key])
-    resolved = _resolve_columns_uncached(header, matchers, fallback, sheet, start_at, log_keys)
+    resolved = _resolve_columns_uncached(
+        header, matchers, fallback, sheet, start_at, log_keys, required=required,
+    )
     _RESOLVE_CACHE[key] = dict(resolved)
     return resolved
 
 
 def _resolve_columns_uncached(header: list, matchers: list, fallback: dict,
-                              sheet: str, start_at: int = 0, log_keys: tuple = ()) -> dict:
+                              sheet: str, start_at: int = 0, log_keys: tuple = (),
+                              *, required: Optional[dict[str, str]] = None) -> dict:
     """シートのヘッダーから各列の位置を解決する（全シート共通）。
 
     付録Eの列番号は実テンプレートと食い違うため（実測で Connections の relation が7列、
@@ -1316,12 +1329,12 @@ def _resolve_columns_uncached(header: list, matchers: list, fallback: dict,
     相対順序を保つため「まだ割り当てていない最初の一致列」を採る。
     start_at は探索開始位置で、FRGシートのように前半にCircuit側の同名列が
     並ぶシートで誤照合を避けるために使う。
-    ヘッダーが取得できない場合のみフォールバックの固定インデックスを用いる。
+    必須列はヘッダーの完全一致で特定する。それ以外で特定できない列は固定位置を使う。
     """
-    if not header:
+    if not header and not required:
         logger.warning(f"{sheet}シートのヘッダーを取得できません。フォールバック列位置を使用します")
         return dict(fallback)
-    norm = [(c or "").strip().lower() for c in header]
+    norm = [(c or "").strip().lower() for c in (header or ())]
     used, resolved, missing = set(), {}, []
 
     def _pick(needles, exact: bool):
@@ -1342,12 +1355,15 @@ def _resolve_columns_uncached(header: list, matchers: list, fallback: dict,
     # 派生列（"Requirements Realization by Interface Review (LLM)" 等）が
     # 本来の列より手前にあるため、そちらに当たってしまう。
     for key, needles in matchers:
+        required_label = required.get(key) if required else None
         found = _pick(needles, exact=True)
-        if found is None:
+        if found is None and required_label is None:
             found = _pick(needles, exact=False)
         if found is not None:
             resolved[key] = found
             used.add(found)
+        elif required_label is not None:
+            raise ValueError(f"{sheet}シートに必須列 '{required_label}' が見つかりません。")
         else:
             resolved[key] = fallback[key]
             missing.append(key)
@@ -1371,7 +1387,8 @@ def _resolve_connection_columns(header: list) -> dict:
 def _resolve_circuit_columns(header: list) -> dict:
     return _resolve_columns(header, CIR_COLUMN_MATCHERS, CIR_FALLBACK, "Circuits",
                             log_keys=("circuit_id","source_of_id","sub_circuits",
-                                      "uniform","transmitter","modulation_type"))
+                                      "uniform","transmitter","modulation_type"),
+                            required={"source_of_id": "Source of ID"})
 
 
 def _resolve_reference_columns(header: list) -> dict:
@@ -1434,7 +1451,8 @@ def _load_connections_csv(filepath: str, contributor: str,
                 receiver_notation=_blank_if_placeholder(_safe_get(row, col["r_notation"])),
                 size=_blank_if_placeholder(_safe_get(row, col["size"])),
                 in_depth_literature=_blank_if_placeholder(_safe_get(row, col["in_depth"])),
-                taxon=_blank_if_placeholder(_safe_get(row, col["taxon"])),
+                taxon=_blank_if_placeholder(
+                    _safe_get(row, col["taxon"]), keep_no_description=True),
                 extra=_extra_from_row(row, header, set(col.values())),
                 measurement_method=_safe_get(row, col["measurement"]) or None,
                 pointers_on_literature=_safe_get(row, col["pointers_lit"]) or None,
@@ -1490,7 +1508,7 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
                 _classify_skipped_row(row[FRG_BODY_START:], i + 2, blank_rows, incomplete_rows)
                 continue
 
-            node_role = _detect_node_role(node_id)
+            node_role = _detect_node_role(node_id, row_no=i + 2)
             capability_mechanism = _safe_get(row, col["capability"], "")
             capability, mechanism = _split_capability_mechanism(capability_mechanism)
             subnode_ids = _split_enumerated(_safe_get(row, col["subnodes"], ""))
@@ -1574,13 +1592,16 @@ def _load_frg_csv(filepath: str, project_id: str, review_endline: Optional[int] 
     return nodes, edges, list(bif_circuit_ids_set)
 
 
-def _detect_node_role(node_id: str) -> str:
+def _detect_node_role(node_id: str, *, row_no: int) -> str:
     """Node IDのプレフィックスからnode_roleを判定する（オントロジー文書 5.1節）"""
     for prefix, role in NODE_ROLE_MAP.items():
         if node_id.startswith(prefix):
             return role
-    logger.warning(f"未知のNode IDプレフィックス: {node_id}。'Capability'として扱います")
-    return "Capability"
+    allowed = ", ".join(NODE_ROLE_MAP)
+    raise ValueError(
+        f"FRGシート {row_no}行目: Node ID {node_id!r} の接頭辞が不正です。"
+        f"使用可能な接頭辞: {allowed}。"
+    )
 
 
 def _split_capability_mechanism(raw: str) -> tuple:
@@ -1624,12 +1645,31 @@ def load_from_sheets(source: str, project_id: str) -> ProjectBundle:
 VALID_NODE_ROLES   = {"Requirement", "Capability", "Uniform", "Assembly"}
 VALID_EDGE_TYPES   = {"SUBNODE", "PROJECTS_TO", "MAPS_TO_BIF", "MAPS_TO_LOCAL",
                       "PROJECTS", "HAS_SUBCIRCUIT"}
-# v3.1: BIF由来Circuitはオントロジー由来のIDを持つため値域を拡張
-VALID_SOURCE_OF_ID = {"makeshift", "collection", "reference",
-                      "dhba", "mba", "uberon", "bna"}
 VALID_CULTIVATE    = {"HARVEST", "GRAFT", None}
 # v3.0: 外部オントロジー（この由来はWholeBIFに載る前提＝BIF側）。分類には使わず整合性警告に使用。
-ONTOLOGY_SOURCES   = {"dhba", "mba", "uberon", "bna"}
+ONTOLOGY_SOURCES   = {"DHBA", "MBA", "UBERON", "BNA", "HOMBA"}
+OTHER_SOURCE_VALUES = {"makeshift", "collection"}
+
+
+def _is_valid_source_of_id(value: str) -> bool:
+    return (value.startswith("[") and value.endswith("]")) or (
+        value.isascii() and (value in ONTOLOGY_SOURCES or value.lower() in OTHER_SOURCE_VALUES)
+    )
+
+
+def _normalize_source_of_id(raw: str, *, location: str = "Source of ID") -> str:
+    """出所コードを大文字に統一し、その他の既知の区分値や文献引用は保持する。"""
+    value = raw.strip()
+    if not value:
+        raise ValueError(f"{location}: 必須項目が空欄です。")
+    upper = value.upper()
+    if value.isascii() and upper in ONTOLOGY_SOURCES:
+        return upper
+    if _is_valid_source_of_id(value):
+        return value
+    raise ValueError(
+        f"{location}: {value!r} は登録できません。文献引用は [著者, 年] 形式で指定してください。"
+    )
 
 
 def validate(bundle: ProjectBundle) -> None:
@@ -1670,7 +1710,7 @@ def validate(bundle: ProjectBundle) -> None:
                 errors.append(f"edges[{i}]: from_node_id未定義: {edge.from_node_id}")
 
     for i, lc in enumerate(bundle.local_circuits):
-        if lc.source_of_id not in VALID_SOURCE_OF_ID:
+        if not _is_valid_source_of_id(lc.source_of_id):
             errors.append(f"local_circuits[{i}]: source_of_idが不正: {lc.source_of_id}")
         if lc.circuit_kind not in ("local", "bif"):
             errors.append(f"local_circuits[{i}]: circuit_kindが不正: {lc.circuit_kind}")
@@ -1716,25 +1756,6 @@ def validate(bundle: ProjectBundle) -> None:
 # 2.5 認可照合（承認済みBIFプロジェクト由来Circuitの実在確認）
 # =============================================================================
 
-def _normalize_source_of_id(raw: str) -> str:
-    """source_of_id を bradb_local_circuits の値域へ正規化する。
-
-    実データの「Source of ID」列は文献引用（例: [Amit, 1994]）を持つことがあり、
-    これは §4.1.3 の [Reference ID]（文献ベース定義）カテゴリに対応するため 'reference' とする。
-
-    v3.1: オントロジー由来（dhba/mba/uberon/bna）を値域に含め、そのまま保持する。
-    BIF由来Circuitは本来オントロジー由来のIDを持つため、makeshiftへ潰すと出所が失われる。
-    """
-    s = (raw or "").strip()
-    if re.match(r"^\[.*\]$", s):            # 文献引用 [...] → reference
-        return "reference"
-    low = s.lower()
-    if low in VALID_SOURCE_OF_ID:
-        return low
-    # 由来不明・空・オントロジー由来（Local化は本来異常）→ 暫定的定義として makeshift
-    return "makeshift"
-
-
 def _register_as_bif_master(bundle: ProjectBundle) -> None:
     """project_kind='bif' のとき、Circuitsシートの全回路をBIF正本として登録する。
 
@@ -1748,7 +1769,6 @@ def _register_as_bif_master(bundle: ProjectBundle) -> None:
         lc.approval_status = "approved"
         lc.approval_source = p.project_id
         lc.verified_at     = now
-        lc.source_of_id    = _normalize_source_of_id(lc.source_of_id)
         if lc.contributor is None:
             lc.contributor = p.contributor
     for cn in bundle.connections:
@@ -1768,7 +1788,7 @@ def classify_circuits(bundle: ProjectBundle, db_config: dict) -> None:
     判定軸（田和辻さんの確認により確定・v3.0から変更なし）:
       - Circuit ID がBIFの正本に実在する → BIFCircuit（ID参照）
       - 実在しない（作りかけ・審査前など） → LocalCircuit（本体に実体格納）
-    Source of ID は分類には使わない（メタ情報。整合性警告にのみ ONTOLOGY_SOURCES を使用）。
+    Source of ID は分類には使わない（出所メタ情報および整合性警告に使用）。
 
     v3.1での変更:
       照合先を WholeBIF-RDB（外部DB）から BRA-DB 自身へ移した。BIFの正本は
@@ -1788,7 +1808,7 @@ def classify_circuits(bundle: ProjectBundle, db_config: dict) -> None:
 
     # FRGのU.ノードが参照する回路（暫定的にMAPS_TO_BIFとして読み込まれている）
     referenced_ids = set(bundle.bif_circuit_ids)
-    # Circuitsシートに定義された回路（全件・生source）
+    # Circuitsシートに定義された回路（全件）
     defs = {lc.circuit_id: lc for lc in bundle.local_circuits}
     all_ids = referenced_ids | set(defs.keys())
 
@@ -1841,13 +1861,11 @@ def classify_circuits(bundle: ProjectBundle, db_config: dict) -> None:
     for cid in sorted(local_ids):
         if cid in defs:
             lc = defs[cid]
-            raw_src = lc.source_of_id
-            if (raw_src or "").strip().lower() in ONTOLOGY_SOURCES:
+            if lc.source_of_id in ONTOLOGY_SOURCES:
                 logger.warning(
-                    f"回路 {cid} はオントロジー由来({raw_src})だが承認済みBIFに不在。"
+                    f"回路 {cid} はオントロジー由来({lc.source_of_id})だが承認済みBIFに不在。"
                     "本来BIFのはずで要確認（暫定Localとして格納）。"
                 )
-            lc.source_of_id    = _normalize_source_of_id(raw_src)
             lc.circuit_kind    = "local"
             lc.approval_status = "unverified"
             if lc.contributor is None:
@@ -2551,7 +2569,7 @@ def write_history(cur, bundle: ProjectBundle, project_key: int) -> None:
 def _import_log_notes(bundle: ProjectBundle, replaced: bool) -> str:
     """bradb_import_log.notes の文字列を組み立てる。
 
-    例: Imported via import_bra_project.py v3.18 (project_kind=bif, replace=yes);
+    例: Imported via import_bra_project.py v3.19 (project_kind=bif, replace=yes);
         sheets: References loaded=12 skipped=0,
         Circuits loaded=3517 skipped=1, Connections loaded=742 skipped=4
     取り込み時刻は imported_at 列に記録されるため notes には含めない。

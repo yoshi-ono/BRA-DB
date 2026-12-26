@@ -1,7 +1,6 @@
 # BRAシートのSQLインポート先一覧
 
-対象: `import_bra_project.py` v3.17 / BRA-DB DDL v4.7
-更新日: 2026-11-08
+対象: `import_bra_project.py` v3.19 / BRA-DB DDL v4.8
 
 ## 1. 全体像
 
@@ -153,7 +152,7 @@ Projectシート第1表からプロジェクトメタ情報を読み、第2表�
 | `Contributor` | ✓ | SQLに保存する。空ならCLIの`--contributor`を使う。 |
 | `Project ID` | ✓ | 意味解釈には使わず、シート記載のまま`sheet_project_id`に保存する。 |
 
-Circuitsシートは `Source of ID` で投入対象を絞らず、Circuit IDがある全行を読み込む。読み込み後の分類は次のとおり。
+Circuitsシートは読み取り範囲内の Circuit ID がある行を読み込む。必須列 `Source of ID` がない場合や、読み込む行の値が空欄または未対応の場合は取り込みを中止する。有効な `Source of ID` の値によって読み込み対象を絞ることはない。読み込み後の分類は次のとおり。
 
 - `project_kind=bif`: 全Circuitを `circuit_kind=bif`, `approval_status=approved` とし、BIF正本として登録する。Connectionも承認済みとして登録する。
 - `project_kind=bra`: BRA-DB内の承認済みBIF正本とCircuit IDを照合する。一致すれば既存正本を参照し、不一致ならlocal Circuitとして登録する。照合は `Source of ID` ではなくCircuit IDで行う。
@@ -173,7 +172,7 @@ SQL側で更新せず警告してスキップし、グラフ側でも同様に�
 |---|---|---|
 | `circuit_id` | `Circuit ID` | 一意キー。競合時は定義元が同じか不明の場合に更新。 |
 | `circuit_kind` | 分類結果 | `local` または `bif`。 |
-| `source_of_id` | `Source of ID` | 小文字の列挙値へ正規化。`[...]` は `reference`、不明・空は `makeshift`。 |
+| `source_of_id` | `Source of ID` | 入力必須。`DHBA`、`MBA`、`UBERON`、`BNA`、`HOMBA` は大文字で保存。`collection`、`makeshift`、文献引用 `[...]` は表記を保持。空欄や `reference` を含む未対応値は取り込みエラー。既存行の `reference` は残す。 |
 | `names` | `Names` |  |
 | `graph_order` | `DHBA graph_order` | 数値変換できない場合は `NULL`。 |
 | `is_uniform` | `Uniform` | `1`, `1.0`, `true`, `yes` を真として扱う。 |
@@ -238,7 +237,7 @@ Sender/Receiver両方がある行だけを取り込む。列位置は原則と�
 | `sender_notation` | `Notation of sCID in Literature` |  |
 | `receiver_notation` | `Notation of rCID in Literature` |  |
 | `reference_id` | `Reference ID` | プレースホルダは `NULL`。 |
-| `taxon` | `Taxon` | プレースホルダは `NULL`。 |
+| `taxon` | `Taxon` | `(No description)` はそのまま保存。空欄やその他のプレースホルダは `NULL`。 |
 | `measurement_method` | `Measurement method` |  |
 | `pointers_on_literature` | `Pointers on literature` |  |
 | `pointers_on_figure` | `Pointers on figure` |  |
@@ -261,7 +260,7 @@ BIFの場合は `approval_source` にプロジェクトID、`verified_at` にイ
 
 | 入力項目 | 判定 | 実際の扱い |
 |---|---|---|
-| `Node ID` | ✓ | SQLに保存し、接頭辞からノード種別を決める。 |
+| `Node ID` | ✓ | SQLに保存し、接頭辞からノード種別を決める。取り込み対象行の接頭辞が `R.`、`C.`、`U.`、`A.` のいずれでもなければ、行番号と Node ID を表示して取り込みを中止する。 |
 | `Subnodes` | ✓ | シート上の順序で`subnodes`に保存し、`SUBNODE`エッジも作成する。 |
 | `Circuit ID` | ✓ | `bradb_bra_nodes.circuit_id`に保存する。 |
 | `Projected Circuits` | ✓ | シート上の順序で`projected_circuits`に保存し、`PROJECTS_TO`エッジも作成する。 |

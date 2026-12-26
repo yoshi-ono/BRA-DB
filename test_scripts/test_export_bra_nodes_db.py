@@ -176,7 +176,9 @@ def compare_values(expected, actual, path=""):
 def normalize_bra_sheet_value(sheet, field, value, *, source=False):
     value = value.strip()
     if sheet == "circuits" and field == "Source of ID":
-        return importer._normalize_source_of_id(value) if source else value.lower()
+        return importer._normalize_source_of_id(value) if source else value
+    if sheet == "connections" and field == "Taxon":
+        return importer._blank_if_placeholder(value, keep_no_description=True) or ""
     if sheet == "circuits" and field == "Uniform":
         return "1" if value.lower() in ("1", "1.0", "true", "yes") else "0"
     if sheet == "circuits" and field == "DHBA: graph_order":
@@ -200,7 +202,7 @@ def normalize_bra_sheet_value(sheet, field, value, *, source=False):
         ("circuits", "Output Semantics (0)"), ("circuits", "Physiological Data"),
         ("circuits", "Comments"), ("connections", "Notation of sCID in Literature"),
         ("connections", "Notation of rCID in Literature"), ("connections", "Size"),
-        ("connections", "Reference ID"), ("connections", "Taxon"),
+        ("connections", "Reference ID"),
         ("connections", "In-depth literature"),
     }:
         return importer._blank_if_placeholder(value) or ""

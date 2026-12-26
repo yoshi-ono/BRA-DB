@@ -304,5 +304,5 @@ erDiagram
 
 - 実線はDDLで宣言された外部キーです。
 - 点線は外部キー制約のない論理参照です。`circuit_id` や `node_id` は業務上の識別子として利用されています。
-- `bradb_circuits` は `bradb_local_circuits` を実体とするビューのため、SQLテーブル図では省略しています。
+- v4.8 で参照用ビュー `bradb_circuits` を廃止しました。Circuit マスタは `bradb_local_circuits` です。
 - AGEのラベルテーブルは継承関係を表し、`start_id` / `end_id` はグラフ上の接続です。SQL層の外部キーではありません。

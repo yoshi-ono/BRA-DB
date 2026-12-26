@@ -101,7 +101,8 @@ class TestBraSheetInputExport(unittest.TestCase):
                 "extra": '{"Status": "computed"}',
             }],
             [{
-                "circuit_id": "c1", "source_of_id": "dhba", "names": "circuit name",
+                "circuit_id": "c1", "source_of_id": "[Amit and Another Author, 1994]",
+                "names": "circuit name",
                 "graph_order": 12.5, "sub_circuit_ids": ["child-b", "child-a"],
                 "is_uniform": True, "transmitter": "GABA", "modulation_type": "type-1",
                 "size": "size-1", "output_semantics_0": "output-0",
@@ -114,7 +115,7 @@ class TestBraSheetInputExport(unittest.TestCase):
                 "sender_notation": "sender notation", "receiver_circuit_id": "receiver",
                 "receiver_relation": ">", "receiver_notation": "receiver notation",
                 "size": "size-2", "comments": "connection comment", "reference_id": "ref",
-                "taxon": "taxon-1", "measurement_method": "method-1",
+                "taxon": "(No description)", "measurement_method": "method-1",
                 "pointers_on_literature": "literature-1", "pointers_on_figure": "figure-1",
                 "in_depth_literature": "in-depth-1", "contributor": "connection-contributor",
                 "extra": {"Project ID": "connection-project", "Doc. Link": "computed"},
@@ -156,7 +157,8 @@ class TestBraSheetInputExport(unittest.TestCase):
                     ], rows[1])
                 elif sheet == "circuits":
                     self.assertEqual([
-                        "c1", "dhba", "circuit name", "12.5", "child-b;\nchild-a;",
+                        "c1", "[Amit and Another Author, 1994]", "circuit name",
+                        "12.5", "child-b;\nchild-a;",
                         "parent;", "TRUE", "GABA", "type-1", "size-1", "output-0",
                         "phys-1", "circuit comment", "circuit-contributor",
                         "circuit-project",
@@ -165,7 +167,7 @@ class TestBraSheetInputExport(unittest.TestCase):
                     self.assertEqual([
                         "sender", "=", "sender notation", "receiver", ">",
                         "receiver notation", "size-2", "connection comment", "ref",
-                        "taxon-1", "method-1", "literature-1", "figure-1", "in-depth-1",
+                        "(No description)", "method-1", "literature-1", "figure-1", "in-depth-1",
                         "connection-contributor", "connection-project",
                     ], rows[1])
                 else:
@@ -478,7 +480,7 @@ class TestExportIntegrationHelpers(unittest.TestCase):
 
     def test_comparison_does_not_hide_invalid_exported_values(self):
         source = target.normalize_bra_sheet_value(
-            "circuits", "Source of ID", "unknown", source=True
+            "circuits", "Source of ID", "makeshift", source=True
         )
         actual = target.normalize_bra_sheet_value("circuits", "Source of ID", "unknown")
         self.assertNotEqual(source, actual)
@@ -506,6 +508,21 @@ class TestExportIntegrationHelpers(unittest.TestCase):
             self.assertEqual("circuits", result["differences"][0]["sheet"])
             self.assertEqual(2, result["differences"][0]["row"])
             self.assertEqual("Names", result["differences"][0]["header"])
+
+    def test_comparison_detects_changed_sources_and_lost_taxon_placeholders(self):
+        for sheet, field, source, expected, changed in (
+            ("circuits", "Source of ID", "dhba", "DHBA", "dhba"),
+            ("circuits", "Source of ID", "HOMBA", "HOMBA", "makeshift"),
+            ("circuits", "Source of ID", "[Amit, 1994]", "[Amit, 1994]", "reference"),
+            ("circuits", "Source of ID", "[Amit, 1994]", "[Amit, 1994]", "[amit, 1994]"),
+            ("connections", "Taxon", "(No description)", "(No description)", ""),
+        ):
+            with self.subTest(sheet=sheet, field=field, changed=changed):
+                self.assertEqual(
+                    expected, target.normalize_bra_sheet_value(sheet, field, source, source=True)
+                )
+                self.assertEqual(expected, target.normalize_bra_sheet_value(sheet, field, expected))
+                self.assertNotEqual(expected, target.normalize_bra_sheet_value(sheet, field, changed))
 
     def test_compare_bra_sheets_ignores_rows_after_review_end_line(self):
         with tempfile.TemporaryDirectory() as expected_name, \
@@ -553,6 +570,7 @@ class TestExportIntegrationHelpers(unittest.TestCase):
                 values[header.index("Project ID")] = "source-project"
             elif sheet == "circuits":
                 values[header.index("Circuit ID")] = "c1"
+                values[header.index("Source of ID")] = "makeshift"
                 values[header.index("Names")] = "expected"
                 values[header.index("Super Class")] = "parent"
                 values[header.index("Project ID")] = "source-project"
@@ -568,8 +586,6 @@ class TestExportIntegrationHelpers(unittest.TestCase):
                 source_header = ["Reference ID", *header, "Formula"]
                 source_row = ["ref", *values, "calculated"]
             else:
-                if sheet == "circuits":
-                    actual_values[header.index("Source of ID")] = "makeshift"
                 source_header = [*header, "Formula"]
                 source_row = [*values, "calculated"]
             source_rows = [source_header, source_row]

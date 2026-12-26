@@ -1,7 +1,6 @@
 # BRAシートのApache AGEインポート先一覧
 
-対象: `import_bra_project.py` v3.17 / BRA-DB DDL v4.7
-更新日: 2026-10-24
+対象: `import_bra_project.py` v3.19 / BRA-DB DDL v4.8
 
 SQL層のテーブル・カラムへの対応は
 [BRAシートのSQLインポート先一覧](./bra_import_destinations.md)を参照。
@@ -34,7 +33,7 @@ Circuits、Connectionsから参照するCircuitは取り込み中のシートだ
 | `region` | `Circuit ID` から導出 |
 | `layer` | `Circuit ID` から導出 |
 | `circuit_kind` | 分類結果 |
-| `source_of_id` | 正規化した `Source of ID` |
+| `source_of_id` | `Source of ID`（`DHBA`、`MBA`、`UBERON`、`BNA`、`HOMBA` は大文字。それ以外の既知の区分値や角括弧付き文献引用は表記を保持） |
 | `is_uniform` | `Uniform` |
 | `transmitter` | `Transmitter` |
 | `approval_status` | 分類結果 |

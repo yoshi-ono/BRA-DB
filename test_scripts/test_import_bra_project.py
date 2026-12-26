@@ -517,6 +517,24 @@ class TestDedicatedInputColumns(unittest.TestCase):
             [(e.edge_type, e.to_node_id, e.order) for e in edges],
         )
 
+    def test_frg_rejects_unknown_or_malformed_node_id_prefix(self):
+        prefix_columns = [f"pre{i}" for i in range(target.FRG_BODY_START)]
+        header = [*prefix_columns, "Node ID"]
+        padding = [""] * len(prefix_columns)
+        valid_rows = [[*padding, node_id] for node_id in ("R.root", "C.cap", "U.unit", "A.group")]
+        with tempfile.TemporaryDirectory() as directory:
+            for node_id in ("X.unknown", "Ccap", "r.lower"):
+                with self.subTest(node_id=node_id):
+                    path = self.write_csv(directory, "frg.csv", [
+                        header, *valid_rows, [*padding, node_id],
+                    ])
+                    with self.assertRaisesRegex(ValueError, r"FRGシート 6行目.*接頭辞が不正") as error:
+                        target._load_frg_csv(path, "project")
+                    self.assertIn(repr(node_id), str(error.exception))
+            nodes, _, _ = target._load_frg_csv(path, "project", review_endline=5)
+            self.assertEqual(["Requirement", "Capability", "Uniform", "Assembly"],
+                             [node.node_role for node in nodes])
+
     def test_connection_project_id_is_loaded_into_dedicated_field(self):
         header = [
             "Sender Circuit ID (sCID)", "sCID relation", "Notation of sCID in Literature",
@@ -533,6 +551,83 @@ class TestDedicatedInputColumns(unittest.TestCase):
 
         self.assertEqual("sheet-project", connections[0].sheet_project_id)
         self.assertEqual({"Status": "done"}, connections[0].extra)
+
+    def test_taxon_keeps_no_description_but_other_placeholders_stay_null(self):
+        header = ["Sender Circuit ID (sCID)", "Receiver Circuit ID (rCID)",
+                  "Reference ID", "Taxon"]
+        values = ["(No description)", "", "n/a", "Mus musculus"]
+        rows = [["s", "r", "(No description)", value] for value in values]
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_csv(directory, "connections.csv", [header, *rows])
+            connections = target._load_connections_csv(path, "fallback")
+
+        self.assertEqual(["(No description)", None, None, "Mus musculus"],
+                         [connection.taxon for connection in connections])
+        self.assertTrue(all(connection.reference_id is None for connection in connections))
+
+    def test_circuits_csv_rejects_unsupported_source_of_id(self):
+        header = ["Circuit ID", "Source of ID", "DHBA: graph_order", "Uniform"]
+        with tempfile.TemporaryDirectory() as directory:
+            for value in ("unknown", " ReFeReNcE ", "[Amit, 1994"):
+                with self.subTest(value=value):
+                    rows = [["c1", "[Amit, 1994]", "", "TRUE"], ["c2", value, "", "TRUE"]]
+                    path = self.write_csv(directory, "circuits.csv", [header, *rows])
+                    with self.assertRaisesRegex(
+                        ValueError, r"3行目 .*Circuit ID=c2.*Source of ID: "
+                    ) as error:
+                        target._load_circuits_csv(path, "project")
+                    self.assertIn(repr(value.strip()), str(error.exception))
+
+    def test_circuits_csv_rejects_blank_or_missing_source_value(self):
+        header = ["Circuit ID", "Source of ID", "DHBA: graph_order", "Uniform"]
+        with tempfile.TemporaryDirectory() as directory:
+            for row in (["c1", ""], ["c1", " \t "], ["c1"]):
+                with self.subTest(row=row):
+                    path = self.write_csv(directory, "circuits.csv", [header, row])
+                    with self.assertRaisesRegex(
+                        ValueError, r"2行目 .*Circuit ID=c1.*Source of ID: 必須項目が空欄"
+                    ):
+                        target._load_circuits_csv(path, "project")
+
+    def test_circuits_csv_cannot_use_another_column_as_source_of_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for column in ("Names", "[WS] Source of ID", "Source of ID Review (LLM)"):
+                with self.subTest(column=column):
+                    path = self.write_csv(directory, "circuits.csv", [
+                        ["Circuit ID", column], ["c1", "collection"],
+                    ])
+                    with self.assertRaisesRegex(ValueError, r"必須列 'Source of ID'"):
+                        target._load_circuits_csv(path, "project")
+
+    def test_classification_preserves_sources_and_uppercases_ontology_codes(self):
+        sources = {
+            "collection": "collection", "makeshift": "makeshift", "DHBA": "DHBA",
+            "mba": "MBA", "uBeRoN": "UBERON", "bna": "BNA", "homba": "HOMBA",
+            "[Amit and Another Author, 1994]": "[Amit and Another Author, 1994]",
+            "dhba": "DHBA",
+        }
+        header = ["Circuit ID", "Source of ID", "Uniform"]
+        rows = [
+            [f"c{i:02d}", source, "TRUE"]
+            for i, source in enumerate(sources)
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_csv(directory, "circuits.csv", [header, *rows])
+            with patch.object(target.psycopg2, "connect") as connect:
+                cursor = connect.return_value.cursor.return_value.__enter__.return_value
+                cursor.fetchall.return_value = []
+                for project_kind in ("bra", "bif"):
+                    with self.subTest(project_kind=project_kind):
+                        bundle = target.ProjectBundle(
+                            project=target.ProjectData(
+                                project_id="project", roi_circuit_id="c00", tlf_description="TLF",
+                                contributor="someone", project_kind=project_kind),
+                            local_circuits=target._load_circuits_csv(path, "project"),
+                        )
+                        target.classify_circuits(bundle, {"host": "local", "dbname": "test"})
+                        target.validate(bundle)
+                        self.assertEqual(list(sources.values()),
+                                         [circuit.source_of_id for circuit in bundle.local_circuits])
 
     def test_reference_contributor_and_project_id_are_loaded(self):
         header = ["Reference ID", "Doc. Link", "BibTex link", "DOI", "BibTex",
@@ -628,10 +723,14 @@ class TestFullCsvAuditHelpers(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(expected, target._normalize_region_category(raw))
 
-    def test_source_kind_normalizes_reference_and_known_ontology(self):
-        self.assertEqual("reference", db_test._source_kind("[Amit, 1994]"))
-        self.assertEqual("dhba", db_test._source_kind("DHBA"))
-        self.assertEqual("makeshift", db_test._source_kind("unknown"))
+    def test_source_kind_preserves_citation_and_uppercases_ontology(self):
+        self.assertEqual("[Amit, 1994]", db_test._source_kind("[Amit, 1994]"))
+        self.assertEqual("DHBA", db_test._source_kind("dhba"))
+        self.assertEqual("HOMBA", db_test._source_kind("Homba"))
+        with self.assertRaisesRegex(ValueError, "必須項目"):
+            db_test._source_kind("")
+        with self.assertRaisesRegex(ValueError, "'unknown'"):
+            db_test._source_kind("unknown")
 
     def test_connection_placeholder_is_normalized_to_null(self):
         self.assertIsNone(db_test._connection_value("(No description)", placeholder=True))

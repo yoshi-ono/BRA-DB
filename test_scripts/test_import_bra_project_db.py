@@ -257,11 +257,17 @@ def _split_list(value, delimiter=","):
 
 def _source_kind(value):
     text = value.strip()
+    if not text:
+        raise ValueError("Source of ID: 必須項目が空欄です。")
     if text.startswith("[") and text.endswith("]"):
-        return "reference"
-    lowered = text.lower()
-    valid = {"makeshift", "collection", "reference", "dhba", "mba", "uberon", "bna"}
-    return lowered if lowered in valid else "makeshift"
+        return text
+    if text.isascii():
+        upper = text.upper()
+        if upper in {"DHBA", "MBA", "UBERON", "BNA", "HOMBA"}:
+            return upper
+        if text.lower() in {"makeshift", "collection"}:
+            return text
+    raise ValueError(f"Source of ID: {text!r} は登録できません")
 
 
 def _connection_value(value, placeholder=False, relation=False):
@@ -671,7 +677,10 @@ def audit_csv_to_sql(args, fixture_dir):
         "Reference ID": lambda value, row: (
             "reference_id", _connection_value(value, placeholder=True)
         ),
-        "Taxon": lambda value, row: ("taxon", _connection_value(value, placeholder=True)),
+        "Taxon": lambda value, row: (
+            "taxon", value.strip() if value.strip().lower() == "(no description)"
+            else _connection_value(value, placeholder=True)
+        ),
         "Measurement method": lambda value, row: ("measurement_method", value.strip()),
         "Pointers on literature": lambda value, row: ("pointers_on_literature", value.strip()),
         "Pointers on figure": lambda value, row: ("pointers_on_figure", value.strip()),

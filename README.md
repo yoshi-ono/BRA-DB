@@ -24,10 +24,17 @@ psql -X -v ON_ERROR_STOP=1 -d bra_db_v4_7 \
   -f DDL/bradb_migration_v43_to_v44.sql \
   -f DDL/bradb_migration_v44_to_v45.sql \
   -f DDL/bradb_migration_v45_to_v46.sql \
-  -f DDL/bradb_migration_v46_to_v47.sql
+  -f DDL/bradb_migration_v46_to_v47.sql \
+  -f DDL/bradb_migration_v47_to_v48.sql
 ```
 
 既存 DB を更新する場合は、先にバックアップを取り、現在のスキーマバージョンから先のマイグレーションだけを順番に適用してください。
+
+v4.8 では `bradb_circuits` ビューを廃止し、実テーブル `bradb_local_circuits` にある `DHBA`、`MBA`、`UBERON`、`BNA`、`HOMBA` の表記を大文字に統一します。独自の SQL やビューが旧ビューを参照している場合は、適用前に実テーブルを参照するよう変更してください（旧ビューの `circuit_key` は実テーブルの `local_circuit_key` に対応します）。依存オブジェクトが残っている場合は連鎖削除せず、マイグレーションが失敗します。
+
+Circuits シートの `Source of ID` は必須です。列がない場合や、取り込み対象行の値が空欄または未対応の場合はインポートを中止します。行の値に問題がある場合は、行番号と Circuit ID を表示します。`reference` は既存行に限って残します。該当行を更新する場合は、元の `[著者, 年]` 形式の文献引用など有効な値に修正してください。
+
+Apache AGE の既存の頂点にも大文字表記を反映する場合や、以前の取り込みで失われた文献引用、Taxon の `(No description)` を復元する場合は、元 CSV を `--replace` で再取り込みしてください。
 
 ### 復元後の Apache AGE グラフ OID の確認
 
