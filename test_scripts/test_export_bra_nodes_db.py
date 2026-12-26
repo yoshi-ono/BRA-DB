@@ -7,11 +7,17 @@
 認証情報を引数で指定する場合:
     .venv_bra_db/bin/python test_scripts/test_export_bra_nodes_db.py \
         --dbname bra_db_v4_6 --user USER --password PASSWORD
+
+既存のCSVをDB接続なしで比較する場合:
+    .venv_bra_db/bin/python test_scripts/test_export_bra_nodes_db.py \
+        --import-dir ./import/bra --export-dir ./export/YT25ITcAssociativeMemory \
+        --project-id YT25ITcAssociativeMemory
 """
 
 import argparse
 import csv
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -76,10 +82,15 @@ class IntegrationFailure(RuntimeError):
     """統合テストを開始できない場合のエラー。"""
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description="export_bra_nodes.pyを外部実行してBRA出力を検証する"
+        description="BRA出力をDB統合テスト、または既存CSVの比較で検証する"
     )
+    parser.add_argument("--import-dir", type=Path, help="比較元のインポートCSVディレクトリ")
+    parser.add_argument("--export-dir", type=Path, help="比較先のbra_sheets CSVディレクトリ")
+    parser.add_argument("--project-id", help="CSV比較対象のプロジェクトID")
+    parser.add_argument("--project-kind", choices=("bra", "bif"),
+                        help="CSV比較対象のプロジェクト種別（既定: bra）")
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, default=5432)
     parser.add_argument("--dbname", default="bra_db_v4_5")
@@ -92,7 +103,11 @@ def parse_args():
         default=ROOT / "test_logs" / "export_bra_nodes",
     )
     parser.add_argument("--timeout", type=int, default=300)
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    file_args = (args.import_dir, args.export_dir, args.project_id)
+    if any(arg is not None for arg in (*file_args, args.project_kind)) and not all(file_args):
+        parser.error("CSV比較には --import-dir、--export-dir、--project-id が必要です")
+    return args
 
 
 def db_config(args):
@@ -124,25 +139,19 @@ def format_result_text(result):
 
 def read_csv(path):
     with path.open(encoding="utf-8", newline="") as stream:
-        return [
-            [cell.replace("\r\n", "\n").replace("\r", "\n") for cell in row]
-            for row in csv.reader(stream)
-        ]
+        reader = csv.reader(stream, strict=True)
+        try:
+            return [
+                [cell.replace("\r\n", "\n").replace("\r", "\n") for cell in row]
+                for row in reader
+            ]
+        except (csv.Error, UnicodeDecodeError) as exc:
+            raise IntegrationFailure(f"CSVを読み込めません: {path}:{reader.line_num}: {exc}") from exc
 
 
 def read_dict_csv(path):
     with path.open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
-
-
-def review_end_lines(project_rows):
-    result = {}
-    for row in project_rows:
-        if len(row) >= 2 and row[0].strip().lower() in {
-            "references", "circuits", "connections", "frg"
-        }:
-            result[row[0].strip().lower()] = int(row[1].strip())
-    return result
 
 
 def compare_values(expected, actual, path=""):
@@ -209,28 +218,41 @@ def normalize_bra_sheet_value(sheet, field, value, *, source=False):
     return value
 
 
-def compare_bra_sheets(expected_dir, actual_dir):
+def compare_bra_sheets(expected_dir, actual_dir, project_id=PROJECT_ID, *, project_kind="bra"):
     """原本の入力列と出力を比較し、数式列・元値を復元できない項目を除外する。"""
-    project_suffix = BRA_SHEET_FILENAMES["project"]
-    project_rows = read_csv(expected_dir / f"{PROJECT_ID}_{project_suffix}.csv")
-    limits = review_end_lines(project_rows)
+    project_path = expected_dir / f"{project_id}_Project.csv"
+    project_rows = read_csv(project_path)
+    if not project_rows or not any(cell.strip() for cell in project_rows[0]):
+        raise IntegrationFailure(f"入力CSVにヘッダーがありません: {project_path}")
+    meta = importer._load_project_meta_csv(project_path)
+    actual_prefix = exporter._safe_name(project_id)
     differences = []
     stats = {"sheets": 0, "cells": 0, "skipped_unrecoverable_cells": 0,
              "difference_count": 0}
     for sheet in FIXTURE_SHEETS:
         suffix = BRA_SHEET_FILENAMES[sheet]
-        expected_path = expected_dir / f"{PROJECT_ID}_{suffix}.csv"
-        actual_path = actual_dir / f"{PROJECT_ID}_{suffix}.csv"
+        expected_path = expected_dir / f"{project_id}_{suffix}.csv"
+        actual_path = actual_dir / f"{actual_prefix}_{suffix}.csv"
+        if sheet == "frg" and project_kind == "bif":
+            if actual_path.exists():
+                differences.append({
+                    "sheet": sheet, "row": 0, "column": 0,
+                    "expected": None, "actual": str(actual_path),
+                    "reason": "BIFではFRGを出力しません",
+                })
+            continue
+        expected = project_rows if sheet == "project" else read_csv(expected_path)
+        if not expected or not any(cell.strip() for cell in expected[0]):
+            raise IntegrationFailure(f"入力CSVにヘッダーがありません: {expected_path}")
         if not actual_path.is_file():
             differences.append({
                 "sheet": sheet, "row": 0, "column": 0,
-                "expected": str(expected_path), "actual": None,
+                "expected": str(actual_path), "actual": None,
                 "reason": "出力ファイルがありません",
             })
             continue
-        expected = read_csv(expected_path)
         if sheet != "project":
-            expected = expected[:limits[sheet]]
+            expected = expected[:getattr(meta, f"{sheet}_review_endline")]
             indices = exporter._sheet_input_indices(sheet, {"columns": expected[0]})
             selected = []
             if sheet == "references":
@@ -240,7 +262,16 @@ def compare_bra_sheets(expected_dir, actual_dir):
                     None,
                 )
                 if reference_id is None:
-                    raise IntegrationFailure("ReferencesのReference IDヘッダーがありません")
+                    raise IntegrationFailure(f"Reference IDヘッダーがありません: {expected_path}")
+            else:
+                key_columns = (0, 3) if sheet == "connections" else (0,)
+                missing_keys = [BRA_SHEET_INPUT_HEADERS[sheet][i]
+                                for i in key_columns if indices[i] is None]
+                if missing_keys:
+                    raise IntegrationFailure(
+                        f"行の識別に必要なヘッダーがありません: {expected_path}: "
+                        + ", ".join(missing_keys)
+                    )
             for row in expected[1:]:
                 values = [row[i] if i is not None and i < len(row) else ""
                           for i in indices]
@@ -258,6 +289,13 @@ def compare_bra_sheets(expected_dir, actual_dir):
         for row_index in range(max(len(expected), len(actual))):
             expected_row = expected[row_index] if row_index < len(expected) else []
             actual_row = actual[row_index] if row_index < len(actual) else []
+            if not (expected_row or actual_row) and row_index >= min(len(expected), len(actual)):
+                differences.append({
+                    "sheet": sheet, "row": row_index + 1, "column": 0,
+                    "expected": [] if row_index < len(expected) else None,
+                    "actual": [] if row_index < len(actual) else None,
+                    "reason": "空行の有無が異なります",
+                })
             for column_index in range(max(len(expected_row), len(actual_row))):
                 expected_cell = expected_row[column_index] if column_index < len(expected_row) else None
                 actual_cell = actual_row[column_index] if column_index < len(actual_row) else None
@@ -804,8 +842,20 @@ def run_csv_and_json_case(
     }
 
 
-def main():
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
+    if args.import_dir is not None:
+        logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s", force=True)
+        try:
+            ok, result = compare_bra_sheets(
+                args.import_dir, args.export_dir, args.project_id,
+                project_kind=args.project_kind or "bra",
+            )
+        except (IntegrationFailure, OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(format_result_text({"status": "PASS" if ok else "FAIL", **result}), end="")
+        return 0 if ok else 1
     try:
         python_path, expected = preflight(args)
     except IntegrationFailure as exc:

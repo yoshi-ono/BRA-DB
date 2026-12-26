@@ -86,6 +86,23 @@ python export_bra_nodes.py \
 - プロジェクトやノードの一覧には `--list projects` または `--list nodes` を指定します。ファイルを出力せず完備性だけを確認するには、エクスポート時に `--verify_only` を追加します。
 - `bra_sheets` のデータシート出力には数式列が含まれません。BRA Data Converter を使用して、元の数式付き Google スプレッドシート形式に変換してください。
 
+### インポート元 CSV と BRA シート出力の比較
+
+[比較テスト](./test_scripts/test_export_bra_nodes_db.py) は、DB に接続せず、インポート元と `--format bra_sheets` で出力済みの CSV を読み取って比較できます。リポジトリの Python 環境で実行してください。
+
+```bash
+python test_scripts/test_export_bra_nodes_db.py \
+  --import-dir ./import/bra \
+  --export-dir ./export/YT25ITcAssociativeMemory \
+  --project-id YT25ITcAssociativeMemory
+```
+
+`--export-dir` には CSV が入っているプロジェクト別ディレクトリを指定します。`--import-dir` には Project、References、Circuits、Connections、FRG の CSV が必要です。BIF の場合は `--project-kind bif` を追加すると、入力の FRG は読み込まず、出力に FRG がないことを確認します。
+
+Project シートは全体を、データシートは `Review End Line` までの取り込み対象行と入力列を行順に比較します。元の数式列は比較せず、既知の値の正規化や、取り込み時に補完される空欄の Contributor は区別しません。CSV のバイト単位の比較ではありません。
+
+結果は JSON で、差分にはシート名・出力上の行と列・入力値と出力値が含まれます。終了コードは `0` が一致、`1` が差分あり、`2` が引数または入力のエラーです。
+
 ## 対話操作のシェルスクリプト
 
 対話操作のシェルスクリプトには [BRA](./import_interactive_bra.sh)・[BIF](./import_interactive_bif.sh)・[WholeBIF](./import_interactive_wholebif.sh) のインポートスクリプト用と、[エクスポートスクリプト](./export_bra.sh)用があります。いずれもリポジトリのルートから実行し、親ディレクトリの `bra_db_profile.sh` を読み込みます。スクリプトの入力パスやプロジェクト情報は固定なので、実行前に確認・変更してください。

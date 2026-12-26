@@ -5,7 +5,10 @@
 """
 
 import csv
+import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -463,21 +466,6 @@ class TestExportIntegrationHelpers(unittest.TestCase):
             item["path"] for item in differences
         })
 
-    def test_review_end_lines_reads_all_sheet_limits(self):
-        rows = [
-            ["Sheet Name", "Review End Line"],
-            ["References", "3"],
-            ["Circuits", "5"],
-            ["Connections", "4"],
-            ["FRG", "5"],
-        ]
-        self.assertEqual({
-            "references": 3,
-            "circuits": 5,
-            "connections": 4,
-            "frg": 5,
-        }, target.review_end_lines(rows))
-
     def test_comparison_does_not_hide_invalid_exported_values(self):
         source = target.normalize_bra_sheet_value(
             "circuits", "Source of ID", "makeshift", source=True
@@ -530,6 +518,10 @@ class TestExportIntegrationHelpers(unittest.TestCase):
             expected = Path(expected_name)
             actual = Path(actual_name)
             self.write_sheet_pair(expected, actual, extra_source_row=True)
+            project_name = f"{target.PROJECT_ID}_Project.csv"
+            rows = [["", *row] for row in target.read_csv(expected / project_name)]
+            self.write_rows(expected / project_name, rows)
+            self.write_rows(actual / project_name, rows)
 
             ok, result = target.compare_bra_sheets(expected, actual)
 
@@ -553,15 +545,60 @@ class TestExportIntegrationHelpers(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(2, result["stats"]["difference_count"])
 
-    def write_sheet_pair(self, expected, actual, extra_source_row=False):
+    def test_file_comparison_cli_reports_match_difference_and_input_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            expected, actual = Path(directory) / "import", Path(directory) / "export"
+            expected.mkdir()
+            actual.mkdir()
+            self.write_sheet_pair(expected, actual, project_id="Another BRA")
+            command = [
+                sys.executable, target.__file__, "--import-dir", str(expected),
+                "--export-dir", str(actual), "--project-id", "Another BRA",
+            ]
+
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual("PASS", report["status"])
+            self.assertEqual(5, report["stats"]["sheets"])
+
+            project = actual / "Another_BRA_Project.csv"
+            self.write_rows(project, [*target.read_csv(project), []])
+            (actual / "Another_BRA_FRG.csv").unlink()
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(1, result.returncode, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual("FAIL", report["status"])
+            self.assertEqual(2, report["stats"]["difference_count"])
+            self.assertEqual([("project", 6), ("frg", 0)], [
+                (diff["sheet"], diff["row"]) for diff in report["differences"]
+            ])
+
+            (expected / "Another BRA_FRG.csv").unlink()
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(2, result.returncode)
+            self.assertIn("Another BRA_FRG.csv", result.stderr)
+
+    def test_bif_comparison_does_not_expect_frg(self):
+        with tempfile.TemporaryDirectory() as directory:
+            expected, actual = Path(directory) / "import", Path(directory) / "export"
+            expected.mkdir()
+            actual.mkdir()
+            self.write_sheet_pair(expected, actual)
+            (actual / f"{target.PROJECT_ID}_FRG.csv").unlink()
+            ok, result = target.compare_bra_sheets(expected, actual, project_kind="bif")
+            self.assertTrue(ok, result)
+            self.assertEqual(4, result["stats"]["sheets"])
+
+    def write_sheet_pair(self, expected, actual, extra_source_row=False, *, project_id=target.PROJECT_ID):
         project_rows = [
             ["Sheet Name", "Review End Line"],
             ["References", "2"], ["Circuits", "2"],
             ["Connections", "2"], ["FRG", "2"],
         ]
-        filename = f"{target.PROJECT_ID}_Project.csv"
-        self.write_rows(expected / filename, project_rows)
-        self.write_rows(actual / filename, project_rows)
+        actual_prefix = project_id.replace(" ", "_")
+        self.write_rows(expected / f"{project_id}_Project.csv", project_rows)
+        self.write_rows(actual / f"{actual_prefix}_Project.csv", project_rows)
         for sheet, header in target.BRA_SHEET_INPUT_HEADERS.items():
             values = [""] * len(header)
             if sheet == "references":
@@ -591,9 +628,9 @@ class TestExportIntegrationHelpers(unittest.TestCase):
             source_rows = [source_header, source_row]
             if extra_source_row:
                 source_rows.append(["outside review"])
-            filename = f"{target.PROJECT_ID}_{target.BRA_SHEET_FILENAMES[sheet]}.csv"
-            self.write_rows(expected / filename, source_rows)
-            self.write_rows(actual / filename, [header, actual_values])
+            suffix = target.BRA_SHEET_FILENAMES[sheet]
+            self.write_rows(expected / f"{project_id}_{suffix}.csv", source_rows)
+            self.write_rows(actual / f"{actual_prefix}_{suffix}.csv", [header, actual_values])
 
     @staticmethod
     def write_rows(path, rows):
