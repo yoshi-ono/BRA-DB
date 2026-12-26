@@ -1,5 +1,5 @@
 -- BRA-DB v4.7 → v4.8: Source of ID に HOMBA と文献引用を許可し、オントロジー識別子を大文字に統一する。
-BEGIN;
+--BEGIN;
 
 -- 初期DDLから構築したDBとダンプから復元したDBでは配置スキーマが異なる。
 SET LOCAL search_path = ag_catalog, public;
@@ -24,4 +24,4 @@ ALTER TABLE bradb_local_circuits
         OR source_of_id COLLATE "C" LIKE '[%]'
     ) NOT VALID;
 
-COMMIT;
+--COMMIT;
