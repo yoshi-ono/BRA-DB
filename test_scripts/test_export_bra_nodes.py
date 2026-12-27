@@ -570,6 +570,10 @@ class TestExportIntegrationHelpers(unittest.TestCase):
             report = json.loads(result.stdout)
             self.assertEqual("FAIL", report["status"])
             self.assertEqual(2, report["stats"]["difference_count"])
+            self.assertEqual(
+                {"project": 1, "references": 0, "circuits": 0, "connections": 0, "frg": 1},
+                report["stats"]["difference_count_by_sheet"],
+            )
             self.assertEqual([("project", 6), ("frg", 0)], [
                 (diff["sheet"], diff["row"]) for diff in report["differences"]
             ])

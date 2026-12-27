@@ -329,6 +329,10 @@ def compare_bra_sheets(expected_dir, actual_dir, project_id=PROJECT_ID, *, proje
                         "actual": actual_cell,
                     })
     stats["difference_count"] = len(differences)
+    counts_by_sheet = dict.fromkeys(FIXTURE_SHEETS, 0)
+    for difference in differences:
+        counts_by_sheet[difference["sheet"]] += 1
+    stats["difference_count_by_sheet"] = counts_by_sheet
     return not differences, {"stats": stats, "differences": differences}
 
 
