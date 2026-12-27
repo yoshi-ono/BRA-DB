@@ -25,9 +25,9 @@ python3 import_bra_project.py \
   --roi_circuit_id "対象脳領域のCircuit ID" \
   --tlf "TLFの説明" \
   --contributor "Yudai Suzuki" \
-  --host localhost \
-  --port 5432 \
-  --dbname bra_db_v4_7 \
+  --host "$BRA_DB_HOST" \
+  --port "$BRA_DB_PORT" \
+  --dbname "$BRA_DB_NAME" \
   --user "$BRA_DB_USER" \
   --password "$BRA_DB_PASSWORD" \
   "${replace_option[@]}" \

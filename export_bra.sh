@@ -88,8 +88,8 @@ fi
 python3 export_bra_nodes.py \
   "${CMD_ARGS[@]}" \
   --out ./export \
-  --host localhost \
-  --port 5432 \
-  --dbname bra_db_v4_7 \
+  --host "$BRA_DB_HOST" \
+  --port "$BRA_DB_PORT" \
+  --dbname "$BRA_DB_NAME" \
   --user "$BRA_DB_USER" \
   --password "$BRA_DB_PASSWORD"
