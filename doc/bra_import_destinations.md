@@ -1,6 +1,6 @@
 # BRAシートのSQLインポート先一覧
 
-対象: `import_bra_project.py` v3.19 / BRA-DB DDL v4.8
+対象: `import_bra_project.py` v3.19 / BRA-DB DDL v4.7
 
 ## 1. 全体像
 

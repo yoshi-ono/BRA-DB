@@ -1,13 +1,26 @@
-pg_dump -C -d bra_db_v4_7 -U bra -f bra_db_v4_7_Create_20261226dump.sql
+# v4.6 のバックアップを別 DB に復元して、v4.7 へ更新する例。
 
-vi bra_db_v4_7_Create_20261226dump.sql
-    bra_db_v4_7 -> bra_db_v4_8
+-- pg_dump -C: CREATE DATABASE 文をダンプに含める
+-- pg_dump -d: 接続先のデータベース名を指定する
+-- pg_dump -U: 接続に使用するユーザー名を指定する
+-- pg_dump -f: ダンプ出力先のファイル名を指定する
 
-sudo -u postgres psql -f bra_db_v4_7_Create_20261226dump.sql
+pg_dump -C -d bra_db_v4_6 -U bra -f bra_db_v4_6_to_v4_7_Create_dump.sql
 
--- SQL に BEGIN, COMMIT があればコメントアウト
-psql -d bra_db_v4_8 -U bra -v ON_ERROR_STOP=1 <<'EOF'
+vi bra_db_v4_6_to_v4_7_Create_dump.sql
+    CREATE DATABASE / ALTER DATABASE / \connect の DB 名:
+        bra_db_v4_6 -> bra_db_v4_7
+
+-- psql -X: ~/.psqlrc を読み込まずに起動する
+-- psql -v ON_ERROR_STOP=1: SQL エラー発生時に処理を停止する
+-- psql -f: 実行する SQL ファイルを指定する
+-- psql -d: 接続先のデータベース名を指定する
+-- psql -U: 接続に使用するユーザー名を指定する
+
+sudo -u postgres psql -X -v ON_ERROR_STOP=1 -f bra_db_v4_6_to_v4_7_Create_dump.sql
+
+psql -X -d bra_db_v4_7 -U bra -v ON_ERROR_STOP=1 <<'EOF'
 BEGIN;
-\i ./DDL/bradb_migration_v47_to_v48.sql
+\i ./DDL/bradb_migration_v46_to_v47.sql
 ROLLBACK;   -- ← まず通るか確認。通ったら COMMIT に変えて本適用
 EOF

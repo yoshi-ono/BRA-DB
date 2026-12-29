@@ -1,7 +1,7 @@
 -- =============================================================================
 -- BRA-DB マイグレーション  v4.6 → v4.7
--- 対象: bradb_migration_v45_to_v46.sql 適用済みのデータベース
--- 目的: BRAシートの入力列のうち、専用列を持たなかった項目を列化する
+-- 対象: v4.6 適用済み、または Source of ID 変更前の v4.7 のデータベース
+-- 目的: BRAシートの入力列を列化し、Source of ID の型と値域を更新する
 --
 -- 背景:
 --   export_bra_nodes.py の BRA_SHEET_INPUT_FIELDS（BRAシートの手動入力列）のうち、
@@ -23,16 +23,20 @@
 --   4. bradb_local_circuits に super_class / sheet_project_id を追加
 --   5. 既存データの extra に入っている値を新しい列へ移し、
 --      bradb_projects.sheet_headers の列対応（mapped）を更新する
+--   6. bradb_circuits ビューを廃止し、Source of ID に HOMBA と文献引用を許可する
 --
 -- Subnodes / Projected Circuits / Capability&Mechanism の原文は既存データに残っていない。
 -- これらは再取り込みで埋まる。NULL の間、エクスポートは従来どおり
 -- AGEエッジと capability / mechanism から復元する。
 -- References / Circuits の4項目も既存データに残っていないため、再取り込みで埋まる。
 --
--- 冪等。再実行しても同じ結果になる。
+-- 冪等。1トランザクションで実行する（psql --single-transaction または BEGIN / COMMIT）。
 -- =============================================================================
 
 --BEGIN;
+
+-- 初期DDLから構築したDBとダンプから復元したDBでは配置スキーマが異なる。
+SET LOCAL search_path = ag_catalog, public;
 
 -- -----------------------------------------------------------------------------
 -- 1. bradb_bra_nodes への列追加
@@ -176,7 +180,30 @@ BEGIN
 END $$;
 
 -- -----------------------------------------------------------------------------
--- 6. 適用後の確認クエリ（手動実行用・コメント）
+-- 6. bradb_circuits ビューの廃止と Source of ID の型・値域の更新
+-- -----------------------------------------------------------------------------
+-- 外部の依存オブジェクトは連鎖削除しない。
+DROP VIEW IF EXISTS bradb_circuits RESTRICT;
+
+ALTER TABLE bradb_local_circuits
+    DROP CONSTRAINT chk_lc_source_of_id,
+    ALTER COLUMN source_of_id TYPE TEXT USING (
+        CASE WHEN upper(source_of_id COLLATE "C") IN ('DHBA', 'MBA', 'UBERON', 'BNA', 'HOMBA')
+             THEN upper(source_of_id COLLATE "C")
+             ELSE source_of_id
+        END
+    );
+
+-- 既存の reference は残し、新規登録・更新にだけ新しい値域を適用する。
+ALTER TABLE bradb_local_circuits
+    ADD CONSTRAINT chk_lc_source_of_id CHECK (
+        source_of_id COLLATE "C" IN ('DHBA', 'MBA', 'UBERON', 'BNA', 'HOMBA')
+        OR lower(source_of_id COLLATE "C") IN ('makeshift', 'collection')
+        OR source_of_id COLLATE "C" LIKE '[%]'
+    ) NOT VALID;
+
+-- -----------------------------------------------------------------------------
+-- 7. 適用後の確認クエリ（手動実行用・コメント）
 -- -----------------------------------------------------------------------------
 -- 新しい列の充足状況:
 --   SELECT p.project_id,
@@ -201,22 +228,6 @@ END $$;
 --COMMIT;
 
 -- =============================================================================
--- ロールバック（必要な場合）
+-- 本適用前の確認は COMMIT の代わりに ROLLBACK する。
+-- コミット後に戻す必要がある場合は、適用前のバックアップから復元する。
 -- =============================================================================
--- 列を削除すると、extra から移した値と sheet_headers の対応も失われる。
--- ロールバック後は対象プロジェクトを再取り込みすること。
--- BEGIN;
--- ALTER TABLE bradb_local_circuits
---     DROP COLUMN IF EXISTS sheet_project_id,
---     DROP COLUMN IF EXISTS super_class;
--- ALTER TABLE bradb_literature
---     DROP COLUMN IF EXISTS sheet_project_id,
---     DROP COLUMN IF EXISTS sheet_contributor;
--- ALTER TABLE bradb_connections DROP COLUMN IF EXISTS sheet_project_id;
--- ALTER TABLE bradb_bra_nodes
---     DROP COLUMN IF EXISTS requirements_realization_by_interface,
---     DROP COLUMN IF EXISTS implementation_of_uniform_circuit,
---     DROP COLUMN IF EXISTS capability_mechanism,
---     DROP COLUMN IF EXISTS projected_circuits,
---     DROP COLUMN IF EXISTS subnodes;
--- COMMIT;

@@ -50,7 +50,7 @@ Projectシートの想定フォーマット（実テンプレート準拠・縦�
         出所コードは大文字に統一する。空欄や未対応値（reference を含む）があれば取り込みを中止する。
         FRGのNode IDに未対応の接頭辞がある場合も取り込みを中止する。
         角括弧付き文献引用とConnectionsのTaxonの
-        (No description) はそのまま保持する（DDL v4.8）。
+        (No description) はそのまま保持する（DDL v4.7）。
     v3.18 (2026-11-14): 取り込み件数の警告と --replace 時のインポートログを修正（小野寺さん報告）
         - Review End Line の範囲内で ID 空欄・空行を読み飛ばし、読み込み件数が
           Review End Line から想定される件数を下回った場合に WARNING を出す

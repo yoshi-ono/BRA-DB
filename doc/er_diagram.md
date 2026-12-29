@@ -78,7 +78,7 @@ erDiagram
     bradb_local_circuits {
         int local_circuit_key PK
         varchar_100 circuit_id UK
-        varchar_20 source_of_id
+        text source_of_id
         text names
         numeric graph_order
         boolean is_uniform
@@ -304,5 +304,5 @@ erDiagram
 
 - 実線はDDLで宣言された外部キーです。
 - 点線は外部キー制約のない論理参照です。`circuit_id` や `node_id` は業務上の識別子として利用されています。
-- v4.8 で参照用ビュー `bradb_circuits` を廃止しました。Circuit マスタは `bradb_local_circuits` です。
+- v4.7 で参照用ビュー `bradb_circuits` を廃止しました。Circuit マスタは `bradb_local_circuits` です。
 - AGEのラベルテーブルは継承関係を表し、`start_id` / `end_id` はグラフ上の接続です。SQL層の外部キーではありません。
