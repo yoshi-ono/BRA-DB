@@ -599,6 +599,37 @@ class TestDedicatedInputColumns(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, r"必須列 'Source of ID'"):
                         target._load_circuits_csv(path, "project")
 
+    def test_missing_ontology_circuits_are_warned_per_source_of_id(self):
+        bundle = target.ProjectBundle(
+            project=target.ProjectData(
+                project_id="project", roi_circuit_id="c00", tlf_description="TLF",
+                contributor="someone", project_kind="bra"),
+            local_circuits=[
+                target.LocalCircuitData(circuit_id=f"{source.lower()}-{i}", source_of_id=source)
+                for source, count in (("BNA", 6), ("DHBA", 5), ("makeshift", 1))
+                for i in range(1, count + 1)
+            ],
+        )
+        with patch.object(target.psycopg2, "connect") as connect:
+            cursor = connect.return_value.cursor.return_value.__enter__.return_value
+            cursor.fetchall.return_value = []
+            with self.assertLogs(target.logger, level="WARNING") as logs:
+                target.classify_circuits(
+                    bundle, {"host": "local", "dbname": "test"}
+                )
+
+        ontology_warnings = [
+            record.getMessage()
+            for record in logs.records
+            if "オントロジー由来 Source of ID=" in record.getMessage()
+        ]
+        self.assertEqual(2, len(ontology_warnings))
+        bna_warning, dhba_warning = ontology_warnings
+        self.assertIn("Source of ID=BNA ", bna_warning)
+        self.assertIn("6件（例: bna-1, bna-2, bna-3, bna-4, bna-5 …）", bna_warning)
+        self.assertIn("Source of ID=DHBA ", dhba_warning)
+        self.assertIn("5件（例: dhba-1, dhba-2, dhba-3, dhba-4, dhba-5）", dhba_warning)
+
     def test_classification_preserves_sources_and_uppercases_ontology_codes(self):
         sources = {
             "collection": "collection", "makeshift": "makeshift", "DHBA": "DHBA",

@@ -1283,6 +1283,7 @@ _RESOLVE_CACHE: dict = {}
 # WholeBIF（Connection 742件）では Relation未記載だけで1,420行出ており、
 # ログが4,000行を超えて本当に見るべきエラーが埋もれていた。
 # 行ごとの詳細は DEBUG レベルで出す（--verbose 相当で確認可能）。
+_WARNING_EXAMPLE_LIMIT = 5
 _WARN_AGG: dict = {}
 
 
@@ -1290,17 +1291,22 @@ def _agg_warn(category: str, example: str) -> None:
     """警告を種類ごとに数え、例を数件だけ保持する。行ごとの詳細はDEBUGへ。"""
     entry = _WARN_AGG.setdefault(category, {"count": 0, "examples": []})
     entry["count"] += 1
-    if len(entry["examples"]) < 5:
+    if len(entry["examples"]) < _WARNING_EXAMPLE_LIMIT:
         entry["examples"].append(example)
     logger.debug(f"{category}: {example}")
+
+
+def _format_warning_summary(count: int, examples: list[str]) -> str:
+    shown = examples[:_WARNING_EXAMPLE_LIMIT]
+    more = " …" if count > len(shown) else ""
+    return f"{count}件（例: {', '.join(shown)}{more}）"
 
 
 def _flush_warnings(stage: str) -> None:
     """集約した警告を種類ごとに1行で出力する。"""
     for category, entry in _WARN_AGG.items():
-        more = " …" if entry["count"] > len(entry["examples"]) else ""
-        logger.warning(f"[{stage}] {category}: {entry['count']}件"
-                       f"（例: {', '.join(entry['examples'])}{more}）")
+        summary = _format_warning_summary(entry["count"], entry["examples"])
+        logger.warning(f"[{stage}] {category}: {summary}")
     _WARN_AGG.clear()
 
 
@@ -1789,6 +1795,7 @@ def classify_circuits(bundle: ProjectBundle, db_config: dict) -> None:
       - Circuit ID がBIFの正本に実在する → BIFCircuit（ID参照）
       - 実在しない（作りかけ・審査前など） → LocalCircuit（本体に実体格納）
     Source of ID は分類には使わない（出所メタ情報および整合性警告に使用）。
+    整合性警告は Source of ID ごとに総件数と回路IDの例（最大5件）を出力する。
 
     v3.1での変更:
       照合先を WholeBIF-RDB（外部DB）から BRA-DB 自身へ移した。BIFの正本は
@@ -1858,14 +1865,12 @@ def classify_circuits(bundle: ProjectBundle, db_config: dict) -> None:
 
     # LocalCircuit（頂点/行）: 実在しない回路。Circuits定義があれば属性つき、無ければ最小。
     local_list = []
+    ontology_missing_ids: dict[str, list[str]] = {}
     for cid in sorted(local_ids):
         if cid in defs:
             lc = defs[cid]
             if lc.source_of_id in ONTOLOGY_SOURCES:
-                logger.warning(
-                    f"回路 {cid} はオントロジー由来({lc.source_of_id})だが承認済みBIFに不在。"
-                    "本来BIFのはずで要確認（暫定Localとして格納）。"
-                )
+                ontology_missing_ids.setdefault(lc.source_of_id, []).append(cid)
             lc.circuit_kind    = "local"
             lc.approval_status = "unverified"
             if lc.contributor is None:
@@ -1878,6 +1883,14 @@ def classify_circuits(bundle: ProjectBundle, db_config: dict) -> None:
                 source_of_id="makeshift",
                 contributor=bundle.project.contributor,
             ))
+    for source_of_id in sorted(ontology_missing_ids):
+        missing_ids = ontology_missing_ids[source_of_id]
+        summary = _format_warning_summary(len(missing_ids), missing_ids)
+        logger.warning(
+            f"オントロジー由来 Source of ID={source_of_id} の回路が承認済みBIFに不在: "
+            f"{summary}。"
+            "本来BIFのはずで要確認（暫定Localとして格納）。"
+        )
     bundle.local_circuits = local_list
 
     # エッジ再分類: MAPS_TO_BIF のうち参照先がLocalなら MAPS_TO_LOCAL に付け替える
