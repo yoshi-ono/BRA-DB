@@ -158,6 +158,9 @@ Circuitsシートは読み取り範囲内の Circuit ID がある行を読み込
 - `project_kind=bra`: BRA-DB内の承認済みBIF正本とCircuit IDを照合する。一致すれば既存正本を参照し、不一致ならlocal Circuitとして登録する。照合は `Source of ID` ではなくCircuit IDで行う。
 - `Source of ID` は分類条件ではなく、SQLへ保存する出所メタ情報である。
 
+BRAの分類ログでは、Circuitsシートのうち承認済みBIFに一致したCircuit IDの件数と、
+FRGから参照された承認済みBIFの件数（`BIF（FRG参照）`）を別々に表示する。
+
 CircuitはDB全体で共有される語彙である。既に他プロジェクトが定義元となっているCircuit IDは
 SQL側で更新せず警告してスキップし、グラフ側でも同様に書き換えない。現在のプロジェクトが
 定義元であるCircuit（または定義元が未設定のCircuit）は取り込み値で更新する。

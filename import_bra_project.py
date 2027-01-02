@@ -1901,7 +1901,8 @@ def classify_circuits(bundle: ProjectBundle, db_config: dict) -> None:
             reclassified += 1
 
     logger.info(
-        f"分類完了: BIF={len(bundle.bif_circuit_ids)}件, Local={len(bundle.local_circuits)}件"
+        f"分類完了: Circuitsシートと承認済みBIFの一致={len(defs.keys() & bif_ids)}件, "
+        f"BIF（FRG参照）={len(bundle.bif_circuit_ids)}件, Local={len(bundle.local_circuits)}件"
         f"（MAPS_TO_LOCALへ付け替え {reclassified}件）"
     )
 
