@@ -599,6 +599,34 @@ class TestDedicatedInputColumns(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, r"必須列 'Source of ID'"):
                         target._load_circuits_csv(path, "project")
 
+    def test_classification_logs_sheet_matches_separately_from_frg_references(self):
+        for frg_ids in ([], ["frg-only"]):
+            with self.subTest(frg_ids=frg_ids):
+                bundle = target.ProjectBundle(
+                    project=target.ProjectData(
+                        project_id="project", roi_circuit_id="c00", tlf_description="TLF",
+                        contributor="someone", project_kind="bra"),
+                    local_circuits=[
+                        target.LocalCircuitData(circuit_id=cid, source_of_id="collection")
+                        for cid in ("sheet-match", "sheet-local")
+                    ],
+                    bif_circuit_ids=frg_ids,
+                )
+                with patch.object(target.psycopg2, "connect") as connect:
+                    cursor = connect.return_value.cursor.return_value.__enter__.return_value
+                    cursor.fetchall.return_value = [
+                        (cid,) for cid in ["sheet-match", *frg_ids]
+                    ]
+                    with self.assertLogs(target.logger, level="INFO") as logs:
+                        target.classify_circuits(bundle, {"host": "local", "dbname": "test"})
+
+                self.assertIn(
+                    f"Circuitsシートと承認済みBIFの一致=1件, BIF（FRG参照）={len(frg_ids)}件",
+                    "\n".join(logs.output),
+                )
+                self.assertEqual(frg_ids, bundle.bif_circuit_ids)
+                self.assertEqual(["sheet-local"], [c.circuit_id for c in bundle.local_circuits])
+
     def test_missing_ontology_circuits_are_warned_per_source_of_id(self):
         bundle = target.ProjectBundle(
             project=target.ProjectData(

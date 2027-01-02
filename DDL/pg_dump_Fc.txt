@@ -1,0 +1,11 @@
+pg_dump -Fc -d bra_db_v4_6 -U bra -f bra_db_v4_6_20261231.dump
+
+sudo -u postgres createdb -T template0 -O bra -E UTF8 --locale=ja_JP.UTF-8 bra_db_v4_7
+
+sudo -u postgres pg_restore --exit-on-error -d bra_db_v4_7 bra_db_v4_6_20261231.dump
+
+psql -X -d bra_db_v4_7 -U bra -v ON_ERROR_STOP=1 <<'EOF'
+BEGIN;
+\i ./DDL/bradb_migration_v46_to_v47.sql
+ROLLBACK;   -- ← まず通るか確認。通ったら COMMIT に変えて本適用
+EOF
