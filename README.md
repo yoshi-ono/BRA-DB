@@ -111,7 +111,7 @@ CLI の全オプションは `python import_bra_project.py --help` と `python e
 
 ## 登録 API
 
-BRA データを HTTP で登録する API（FastAPI）を `api/` に置いています。中身は上のインポートスクリプトと同じ処理です。使い方とサーバーへの設置手順は [登録 API の説明](./doc/api.md) を見てください。
+BRA データを HTTP で登録する API（FastAPI）を [api_app/](./api_app/) に置いています。中身は上のインポートスクリプトと同じ処理です。使い方とサーバーへの設置手順は [登録 API の説明](./doc/api.md)、インストーラーを起動せずに設置する場合は [手動設置手順](./doc/api.md#手で設置する)を見てください。
 
 ## 関連資料
 

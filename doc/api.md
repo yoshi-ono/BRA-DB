@@ -117,13 +117,222 @@ sudo "$stage/api_deploy/install.sh" --db-name bra_db_v4_7 \
 
 ### 手で設置する
 
-インストーラーを使わない場合は、次の例を参考にしてください。
+[インストーラー](../api_deploy/install.sh)を起動せず、同じ構成を Ubuntu / Debian 上で手動で作ります。例では DB 名を `bra_db_v4_7`、DB ロールを `bra_api_writer`、ローカルの待ち受けを `127.0.0.1:8080` とします。公開する場合だけ `bra-api.example.org` と `admin@example.org` を実際の値に置き換えてください。
 
-- 依存パッケージ: [api_app/requirements_api.txt](../api_app/requirements_api.txt)
-- 書き込み用アカウント: [api_deploy/grant_api_writer.sql](../api_deploy/grant_api_writer.sql)
-- 設定ファイル: [api_app/.env.example](../api_app/.env.example)
-- systemd: [api_deploy/bra-db-api.service](../api_deploy/bra-db-api.service)
-- nginx: [api_deploy/nginx-bra-db-api.conf](../api_deploy/nginx-bra-db-api.conf)
+以下は同じ Bash セッションで、一工程ずつ実行します。各コマンドの成功を確認してから次に進んでください。インストーラーや別の管理者による変更とは並行して行わないでください。更新では、先に既存の unit、nginx サイト、自動起動の有効・無効を確認し、障害時に今のリリースへ戻せることを確認します。
+
+#### 1. 配置元と PostgreSQL を確認する
+
+Python 3.9 以上、`python3-venv`、PostgreSQL クライアント、`curl`、systemd が必要です。信頼できるコミットを選び、リポジトリのルートから必要なファイルだけを root 管理の場所に展開します。`HEAD` は確認済みのコミットに置き換えられます。
+
+```bash
+set -o pipefail
+stage=$(sudo mktemp -d /opt/bra-db-api-src.XXXXXXXX)
+git archive HEAD api_app api_deploy import_bra_project.py |
+  sudo tar --no-same-owner --no-same-permissions -xf - -C "$stage"
+sudo namei -l "$stage/api_deploy/bra-db-api.service"
+sudo find "$stage" -type l -print
+/usr/bin/python3 --version
+```
+
+この手順で使う展開元、配置先、`/etc` の設定ファイルとその親ディレクトリが root 管理下にあり、他ユーザーが書き込めないことを確認します。`find` がリンクを表示した場合や、既存の配置先・設定ファイルがシンボリックリンクの場合は中止してください。後で作成する nginx の有効化リンクだけは例外です。
+
+ローカル DB の場合は、実際に使用するポートと DB を指定して、AGE とグラフを確認します。`shared_preload_libraries` に `age` が含まれ、2つ目の結果に `bradb_graph` が表示されることが目安です。
+
+```bash
+sudo -u postgres env -i PATH=/usr/bin:/bin HOME=/nonexistent \
+  psql -X -h /var/run/postgresql -p 5432 -U postgres \
+  -d bra_db_v4_7 -v ON_ERROR_STOP=1 \
+  -c 'SHOW shared_preload_libraries;' \
+  -c "SELECT nspname FROM pg_namespace WHERE nspname = 'bradb_graph';"
+```
+
+#### 2. 専用ユーザーを用意し、新しいリリースを作る
+
+`bradb-api`（実行用）と `bradb-api-build`（依存導入用）がなければ、それぞれ作成します。既存の場合は `getent passwd` と `id` で確認し、別々の非 root UID、専用の非 root グループ、`nologin` シェルを持つ専用アカウントの場合に限って再利用します。
+
+```bash
+sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin bradb-api
+sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin bradb-api-build
+```
+
+`/opt/bra-db-api` が既存の場合は、先に `sudo namei -l /opt/bra-db-api` で実体と権限を確認し、問題がなければ最初の `install -d` は不要です。更新でも新しい `release.*` を作り、使用中のリリースや仮想環境を上書きしません。
+
+```bash
+sudo install -d -o root -g root -m 755 /opt/bra-db-api
+release=$(sudo mktemp -d /opt/bra-db-api/release.XXXXXXXX)
+sudo chmod 755 "$release"
+sudo install -d -m 755 "$release/app/api_app"
+sudo install -m 644 \
+  "$stage/api_app/__init__.py" "$stage/api_app/bra-db-api.py" \
+  "$stage/api_app/requirements_api.txt" "$release/app/api_app/"
+sudo install -m 644 "$stage/import_bra_project.py" "$release/app/"
+sudo install -m 644 "$stage/api_deploy/grant_api_writer.sql" "$release/"
+sudo install -d -o bradb-api-build -m 755 "$release/venv"
+```
+
+信頼できるパッケージ取得元から wheel のみを導入します。`pip` を root で実行しないでください。導入後に仮想環境を root 所有に戻し、実行用ユーザーで API を読み込めることを確認します。
+
+```bash
+sudo -u bradb-api-build env -i PATH=/usr/bin:/bin HOME=/nonexistent \
+  /usr/bin/python3 -I -m venv "$release/venv"
+sudo -u bradb-api-build env -i PATH=/usr/bin:/bin HOME=/nonexistent \
+  "$release/venv/bin/python" -I -m pip --isolated install \
+  --no-input --no-cache-dir --only-binary=:all: psycopg2-binary==2.9.13 \
+  -r "$release/app/api_app/requirements_api.txt"
+sudo chown -hR root:root "$release/venv"
+sudo chmod -R go-w,a-s "$release/venv"
+(
+  cd "$release/app" &&
+  sudo -u bradb-api env -i PATH=/usr/bin:/bin HOME=/nonexistent \
+    "$release/venv/bin/python" -B -c \
+    'from uvicorn.importer import import_from_string; import_from_string("api_app.bra-db-api:app")'
+)
+```
+
+#### 3. DB ロールと秘密情報を設定する
+
+**更新時は、この工程を飛ばします。** `/etc/bra-db-api.env` が既にある場合は `sudo namei -l /etc/bra-db-api.env` で、リンクではない通常ファイル、root 所有（`root:root`）、権限 `0600` であることを確認し、そのまま使用します。DB ロール、パスワード、API トークンも変更しません。
+
+初回でローカル DB に専用ロールを新設する場合は、パスワードマネージャー等で強いパスワードを生成し、次の `psql` の非表示プロンプトに2回入力します。[権限設定 SQL](../api_deploy/grant_api_writer.sql) はトランザクション内で実行され、同名ロールが既にあれば失敗します。既存の専用ロールを使う場合やリモート DB の場合は、このコマンドを実行せず、DB 管理者に対象 DB の権限と資格情報を確認してください。
+
+```bash
+sudo -u postgres env -i PATH=/usr/bin:/bin HOME=/nonexistent \
+  psql -X -h /var/run/postgresql -p 5432 -U postgres \
+  -d bra_db_v4_7 -v ON_ERROR_STOP=1 --single-transaction \
+  -v writer=bra_api_writer -f "$release/grant_api_writer.sql"
+```
+
+続いて、DB パスワードとは別に強いランダムな API トークンを発行します。値はパスワードマネージャー等で生成し、端末記録や共有ログを使っていない管理セッションで扱ってください。root 所有・`0600` の一時ファイルを作り、バックアップやスワップファイルを残さない信頼できるエディターで以下を記入します。`nano` の例です。
+
+```bash
+env_tmp=$(sudo mktemp /etc/.bra-db-api.env.XXXXXXXX)
+sudo /usr/bin/nano --ignorercfiles "$env_tmp"
+```
+
+```ini
+BRA_DB_HOST=localhost
+BRA_DB_PORT=5432
+BRA_DB_NAME=bra_db_v4_7
+BRA_DB_USER=bra_api_writer
+BRA_DB_PASSWORD="実際のDBパスワード"
+BRA_DB_SSLMODE=
+BRA_API_TOKENS="braes:実際のAPIトークン"
+BRA_API_MAX_UPLOAD_MB=50
+BRA_API_IMPORT_WAIT_SEC=600
+```
+
+これは systemd の `EnvironmentFile` です。`source` や `.` では読み込まないでください。二重引用符内の `\` と `"` は、それぞれ `\\` と `\"` として記述します。リモート DB の場合は証明書と一致するホスト名を使い、`BRA_DB_SSLMODE=verify-full` と、必要に応じて `PGSSLROOTCERT=/path/to/ca.pem` を指定します。CA ファイルはサービスユーザーが読める、ホームディレクトリ以外の場所に置きます。
+
+値を置き換えたことを確認し、既存ファイルを上書きしない方法で公開します。最後の `rm` はリンク作成が成功した場合だけ実行されます。
+
+```bash
+sudo chown root:root "$env_tmp" &&
+  sudo chmod 600 "$env_tmp" &&
+  sudo ln -T "$env_tmp" /etc/bra-db-api.env &&
+  sudo rm -- "$env_tmp"
+```
+
+#### 4. systemd に登録し、ローカルで確認する
+
+既存の unit がある更新では、通常ファイルであることを確認してから `sudo install -m 600 /etc/systemd/system/bra-db-api.service "$release/unit.previous"` で退避します。既存のドロップイン設定も確認し、実行ユーザーやローカル待ち受けを変更する設定があれば解消してから進めます。
+
+[unit のひな形](../api_deploy/bra-db-api.service)の起動パスを今回のリリースに差し替えます。サービスは非特権ユーザー `bradb-api`、ワーカー1つ、ループバック専用のまま起動します。
+
+```bash
+unit=/etc/systemd/system/bra-db-api.service
+unit_tmp=$(sudo mktemp /etc/systemd/system/.bra-db-api.XXXXXXXX)
+sudo sed -e "s|/opt/BRA-DB/.venv_bra_db|$release/venv|g" \
+  -e "s|^WorkingDirectory=/opt/BRA-DB$|WorkingDirectory=$release/app|" \
+  "$stage/api_deploy/bra-db-api.service" |
+  sudo tee "$unit_tmp" >/dev/null &&
+  sudo chmod 644 "$unit_tmp" &&
+  sudo mv -fT "$unit_tmp" "$unit"
+sudo systemd-analyze verify "$unit"
+sudo systemctl daemon-reload
+sudo systemctl restart bra-db-api
+sudo systemctl is-active bra-db-api
+curl -fsS --noproxy '*' http://127.0.0.1:8080/healthz
+```
+
+`active` と、応答に `"db":"ok"` が含まれることを確認します。失敗した場合は外部公開や自動起動に進まず、管理者が `sudo journalctl -u bra-db-api -n 30 --no-pager` で原因を確認してください。ログや設定ファイルを共有する場合は認証情報を含めないでください。
+
+#### 5. HTTPS で公開する場合のみ nginx を設定する
+
+初回公開の例です。`nginx` と `certbot` を用意し、DNS をこのサーバーへ向け、証明書の検証前に TCP 80 番、公開前に TCP 443 番に到達できるようにします。この例は IPv4 用です。AAAA レコードを設定する場合は nginx とファイアウォールを IPv6 にも対応させてください。既存の同名サイトや同じドメインの仮想ホストがある場合は上書きせず、管理者が設定を退避して移行してください。すでに HTTPS で公開しているサイトの更新でドメインとポートが変わらない場合は、nginx 設定を維持し、公開 URL の確認だけ行います。
+
+まず HTTP では ACME の認証ファイルだけを返し、それ以外は `404` にします。証明書が用意できるまで API をプロキシしません。作業前に `sudo nginx -t` が成功することを確認してください。
+
+```bash
+domain=bra-api.example.org
+email=admin@example.org
+sudo install -d -o root -g root -m 755 /var/lib/bra-db-api-acme
+site=/etc/nginx/sites-available/bra-db-api
+enabled_site=/etc/nginx/sites-enabled/bra-db-api
+site_tmp=$(sudo mktemp /etc/nginx/sites-available/.bra-db-api.XXXXXXXX)
+sudo tee "$site_tmp" >/dev/null <<EOF
+# BRA-DB API managed HTTPS site: $domain
+server {
+    listen 80;
+    server_name $domain;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/bra-db-api-acme;
+        try_files \$uri =404;
+    }
+    location / { return 404; }
+}
+EOF
+sudo chmod 644 "$site_tmp" &&
+  sudo ln -T "$site_tmp" "$site" &&
+  sudo rm -- "$site_tmp" &&
+  sudo ln -sT "$site" "$enabled_site" &&
+  sudo nginx -t && sudo systemctl reload nginx
+```
+
+証明書を取得します。失敗時は HTTPS の設定に進まず、DNS やファイアウォールを見直してください。
+
+```bash
+sudo certbot certonly --webroot -w /var/lib/bra-db-api-acme \
+  --cert-name "$domain" -d "$domain" \
+  --keep-until-expiring --non-interactive --agree-tos -m "$email" \
+  --deploy-hook '/usr/bin/systemctl reload nginx'
+```
+
+現在の HTTP 専用設定を退避し、ACME 以外を HTTPS へリダイレクトするように変更します。続いて [nginx の HTTPS 設定例](../api_deploy/nginx-bra-db-api.conf)のドメインと証明書パスを今回の値に差し替えて追加します。既存の工事用設定を差し替えるためのコマンドであり、すでに HTTPS のある設定には繰り返し実行しないでください。
+
+```bash
+sudo install -m 600 "$site" "$release/site.acme"
+site_tmp=$(sudo mktemp /etc/nginx/sites-available/.bra-db-api.XXXXXXXX)
+{
+  sudo sed "s|location / { return 404; }|location / { return 308 https://$domain\$request_uri; }|" \
+    "$release/site.acme" &&
+  sudo sed "s/bra-api\.example\.org/$domain/g" "$stage/api_deploy/nginx-bra-db-api.conf"
+} | sudo tee "$site_tmp" >/dev/null &&
+  sudo chmod 644 "$site_tmp" &&
+  sudo mv -fT "$site_tmp" "$site" &&
+  sudo nginx -t && sudo systemctl reload nginx
+```
+
+外部から、HTTP は HTTPS にリダイレクトされ、HTTPS の証明書検証と DB 接続が成功することを確認します。HTTP の確認にトークンを付けないでください。
+
+```bash
+curl -sS -D - -o /dev/null "http://$domain/healthz"
+curl -fsS "https://$domain/healthz"
+sudo certbot renew --dry-run --cert-name "$domain"
+```
+
+#### 6. 自動起動を有効にする／失敗時に戻す
+
+ローカルの接続確認と、公開する場合は HTTPS の確認が終わってから、自動起動を有効にします。
+
+```bash
+sudo systemctl enable bra-db-api
+```
+
+- **サービスの更新に失敗した場合:** `"$release/unit.previous"` を `/etc/systemd/system/bra-db-api.service` に権限 `0644` で復元し、`sudo systemctl daemon-reload`、`sudo systemctl restart bra-db-api` の順に実行します。再度 `/healthz` を確認し、自動起動の有効・無効も元に戻してください。旧リリースは復元先の unit が参照するため削除しないでください。
+- **新規サービスを取り消す場合:** `sudo systemctl disable --now bra-db-api` で停止し、今回作った unit だけを削除して `sudo systemctl daemon-reload` を実行します。
+- **nginx の変更に失敗した場合:** `"$release/site.acme"` があれば元のサイトパスに権限 `0644` で戻し、`sudo nginx -t` が成功してから `sudo systemctl reload nginx` を実行します。新規サイトそのものを取り消す場合は、この手順で作った有効化リンクとサイトファイルだけを削除し、同様に検査・再読み込みします。以前からあった HTTPS サイトを移行していた場合は、退避した設定と有効化状態に戻してください。
+- **DB と秘密情報:** サービスや nginx を戻しても、作成済みのロール、設定ファイル、証明書は残ります。再試行時には既存の資格情報を利用し、不要になったものの削除や失効は利用状況を確認してから別途行ってください。
 
 ## テスト
 
