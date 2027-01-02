@@ -123,13 +123,22 @@ sudo "$stage/api_deploy/install.sh" --db-name bra_db_v4_7 \
 
 #### 1. 配置元と PostgreSQL を確認する
 
-Python 3.9 以上、`python3-venv`、PostgreSQL クライアント、`curl`、systemd が必要です。信頼できるコミットを選び、リポジトリのルートから必要なファイルだけを root 管理の場所に展開します。`HEAD` は確認済みのコミットに置き換えられます。
+Python 3.9 以上、`python3-venv`、PostgreSQL クライアント、`curl`、systemd が必要です。信頼できるコミットを選び、リポジトリのルートから必要なファイルだけを root 管理の場所に展開します。
+
+例では確認済みのコミットが `HEAD` です。別のコミットを使う場合は、`HEAD` を GitHub で確認した完全なコミット ID に置き換えてください。展開に使う完全な ID を先に確定し、その ID を `git rev-parse --short` で短縮します。一時ファイルやディレクトリの名前にはこの短縮 ID と `mktemp` のランダムな末尾が付きます。短縮 ID の長さはローカルの Git が決めるため、GitHub の表示と異なる場合があります。
 
 ```bash
 set -o pipefail
-stage=$(sudo mktemp -d /opt/bra-db-api-src.XXXXXXXX)
-git archive HEAD api_app api_deploy import_bra_project.py |
-  sudo tar --no-same-owner --no-same-permissions -xf - -C "$stage"
+commit=$(git rev-parse --verify 'HEAD^{commit}') &&
+  commit_short=$(git rev-parse --short "$commit") &&
+  stage=$(sudo mktemp -d "/opt/bra-db-api-src.$commit_short.XXXXXXXX") &&
+  git archive "$commit" api_app api_deploy import_bra_project.py |
+    sudo tar --no-same-owner --no-same-permissions -xf - -C "$stage"
+```
+
+コミット ID の取得や展開に失敗した場合は、次の確認に進まないでください。
+
+```bash
 sudo namei -l "$stage/api_deploy/bra-db-api.service"
 sudo find "$stage" -type l -print
 /usr/bin/python3 --version
@@ -160,7 +169,7 @@ sudo useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nol
 
 ```bash
 sudo install -d -o root -g root -m 755 /opt/bra-db-api
-release=$(sudo mktemp -d /opt/bra-db-api/release.XXXXXXXX)
+release=$(sudo mktemp -d "/opt/bra-db-api/release.$commit_short.XXXXXXXX")
 sudo chmod 755 "$release"
 sudo install -d -m 755 "$release/app/api_app"
 sudo install -m 644 \
@@ -203,10 +212,16 @@ sudo -u postgres env -i PATH=/usr/bin:/bin HOME=/nonexistent \
   -v writer=bra_api_writer -f "$release/grant_api_writer.sql"
 ```
 
-続いて、DB パスワードとは別に強いランダムな API トークンを発行します。値はパスワードマネージャー等で生成し、端末記録や共有ログを使っていない管理セッションで扱ってください。root 所有・`0600` の一時ファイルを作り、バックアップやスワップファイルを残さない信頼できるエディターで以下を記入します。`nano` の例です。
+続いて、DB パスワードとは別に、インストーラーと同じ方法でランダムな API トークンを生成します。このコマンドはトークンを画面に表示するため、端末記録や画面共有をしていない管理セッションで実行し、出力を共有ログに残さないでください。
 
 ```bash
-env_tmp=$(sudo mktemp /etc/.bra-db-api.env.XXXXXXXX)
+/usr/bin/python3 -I -c 'import secrets; print(secrets.token_urlsafe(32))'
+```
+
+root 所有・`0600` の一時ファイルを作り、バックアップやスワップファイルを残さない信頼できるエディターで以下を記入します。`BRA_API_TOKENS` の `実際のAPIトークン` は、上のコマンドが出力した値に置き換えてください。`nano` の例です。
+
+```bash
+env_tmp=$(sudo mktemp "/etc/.bra-db-api.env.$commit_short.XXXXXXXX")
 sudo /usr/bin/nano --ignorercfiles "$env_tmp"
 ```
 
@@ -241,7 +256,7 @@ sudo chown root:root "$env_tmp" &&
 
 ```bash
 unit=/etc/systemd/system/bra-db-api.service
-unit_tmp=$(sudo mktemp /etc/systemd/system/.bra-db-api.XXXXXXXX)
+unit_tmp=$(sudo mktemp "/etc/systemd/system/.bra-db-api.$commit_short.XXXXXXXX")
 sudo sed -e "s|/opt/BRA-DB/.venv_bra_db|$release/venv|g" \
   -e "s|^WorkingDirectory=/opt/BRA-DB$|WorkingDirectory=$release/app|" \
   "$stage/api_deploy/bra-db-api.service" |
@@ -269,7 +284,7 @@ email=admin@example.org
 sudo install -d -o root -g root -m 755 /var/lib/bra-db-api-acme
 site=/etc/nginx/sites-available/bra-db-api
 enabled_site=/etc/nginx/sites-enabled/bra-db-api
-site_tmp=$(sudo mktemp /etc/nginx/sites-available/.bra-db-api.XXXXXXXX)
+site_tmp=$(sudo mktemp "/etc/nginx/sites-available/.bra-db-api.$commit_short.XXXXXXXX")
 sudo tee "$site_tmp" >/dev/null <<EOF
 # BRA-DB API managed HTTPS site: $domain
 server {
@@ -302,7 +317,7 @@ sudo certbot certonly --webroot -w /var/lib/bra-db-api-acme \
 
 ```bash
 sudo install -m 600 "$site" "$release/site.acme"
-site_tmp=$(sudo mktemp /etc/nginx/sites-available/.bra-db-api.XXXXXXXX)
+site_tmp=$(sudo mktemp "/etc/nginx/sites-available/.bra-db-api.$commit_short.XXXXXXXX")
 {
   sudo sed "s|location / { return 404; }|location / { return 308 https://$domain\$request_uri; }|" \
     "$release/site.acme" &&
