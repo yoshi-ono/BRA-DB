@@ -1,4 +1,4 @@
-"""api/app.py（BRA-DB 登録 API）のテスト。
+"""api_app/bra-db-api.py（BRA-DB 登録 API）のテスト。
 
 DB を使わないテストはそのまま動く:
     python -m pytest test_scripts/test_api.py
@@ -17,6 +17,7 @@ import sys
 import unittest
 import uuid
 import zipfile
+from importlib import import_module
 from pathlib import Path
 from unittest import mock
 
@@ -25,8 +26,9 @@ sys.path.insert(0, str(ROOT))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from api import app as api_app  # noqa: E402
 import import_bra_project as importer  # noqa: E402
+
+api_app = import_module("api_app.bra-db-api")
 
 TOKEN = "test-token-0123456789abcdef"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}

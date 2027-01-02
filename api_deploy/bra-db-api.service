@@ -11,7 +11,7 @@ Group=bradb-api
 WorkingDirectory=/opt/BRA-DB
 EnvironmentFile=/etc/bra-db-api.env
 # 取り込みは1件ずつ実行するため、ワーカーは1つにする
-ExecStart=/opt/BRA-DB/.venv_bra_db/bin/uvicorn api.app:app --host 127.0.0.1 --port 8080 --workers 1 --proxy-headers
+ExecStart=/opt/BRA-DB/.venv_bra_db/bin/uvicorn api_app.bra-db-api:app --host 127.0.0.1 --port 8080 --workers 1 --proxy-headers
 Restart=on-failure
 NoNewPrivileges=true
 PrivateTmp=true

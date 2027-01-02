@@ -1,24 +1,19 @@
-#!/usr/bin/env bash
-# =============================================================================
-# BRA-DB 登録 API のインストーラー
-#
-# BRA-DB と同じサーバー（Ubuntu / Debian）で、root で実行する。
-# リポジトリを取得したディレクトリから:
-#   sudo ./deploy/install.sh --db-name bra_db_v4_7
-#
-# HTTPS で公開する場合（nginx と certbot が入っていること）:
-#   sudo ./deploy/install.sh --db-name bra_db_v4_7 \
-#        --domain bra-api.example.org --email admin@example.org
-#
-# 2回目以降の実行は更新として動く。設定ファイル（DB パスワードとトークン）は
-# そのまま残し、コードと依存パッケージを入れ直してサービスを再起動する。
-# =============================================================================
+#!/bin/bash -p
+# root 管理下に展開した、信頼できるリリースから実行する。手順は doc/api.md。
 set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
 
 INSTALL_DIR=/opt/bra-db-api
 ENV_FILE=/etc/bra-db-api.env
 SERVICE_NAME=bra-db-api
 SERVICE_USER=bradb-api
+BUILD_USER=bradb-api-build
+UNIT=/etc/systemd/system/bra-db-api.service
+SITE=/etc/nginx/sites-available/bra-db-api
+ENABLED_SITE=/etc/nginx/sites-enabled/bra-db-api
+ACME_ROOT=/var/lib/bra-db-api-acme
+PYTHON=/usr/bin/python3
 DB_NAME=""
 DB_USER=bra_api_writer
 DB_HOST=localhost
@@ -28,276 +23,346 @@ PORT=8080
 DOMAIN=""
 EMAIL=""
 CREATE_DB_USER=1
-PYTHON=${PYTHON:-python3}
 
 usage() {
     cat <<'EOF'
-使い方: sudo ./deploy/install.sh --db-name <DB名> [オプション]
+使い方: sudo ./api_deploy/install.sh --db-name <DB名> [オプション]
 
-  --db-name NAME        登録先の BRA-DB（必須。例: bra_db_v4_7）
-  --db-user NAME        API が使う書き込み用アカウント（既定: bra_api_writer）
+  --db-name NAME        登録先の BRA-DB（必須）
+  --db-user NAME        初回に作る専用 DB アカウント（既定: bra_api_writer）
   --db-host HOST        DB のホスト（既定: localhost）
   --db-port PORT        DB のポート（既定: 5432）
-  --skip-db-user        アカウントを作らない（既存のアカウントを使う。
-                        パスワードは環境変数 BRA_DB_PASSWORD で渡す）
+  --skip-db-user        アカウントは変更しない。初回は BRA_DB_PASSWORD を渡す
   --client NAME         最初に発行するトークンの名前（既定: braes）
-  --port PORT           API が待ち受けるローカルのポート（既定: 8080）
+  --port PORT           API のローカルポート（既定: 8080）
   --domain DOMAIN       nginx で HTTPS 公開するドメイン（省略時は nginx を触らない）
-  --email EMAIL         certbot に登録するメールアドレス（--domain と一緒に使う）
+  --email EMAIL         Let's Encrypt の連絡先（--domain と一緒に使う）
   --install-dir DIR     設置先（既定: /opt/bra-db-api）
   -h, --help            この説明
 EOF
 }
 
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --db-name)      DB_NAME="$2"; shift 2 ;;
-        --db-user)      DB_USER="$2"; shift 2 ;;
-        --db-host)      DB_HOST="$2"; shift 2 ;;
-        --db-port)      DB_PORT="$2"; shift 2 ;;
-        --skip-db-user) CREATE_DB_USER=0; shift ;;
-        --client)       CLIENT_NAME="$2"; shift 2 ;;
-        --port)         PORT="$2"; shift 2 ;;
-        --domain)       DOMAIN="$2"; shift 2 ;;
-        --email)        EMAIL="$2"; shift 2 ;;
-        --install-dir)  INSTALL_DIR="$2"; shift 2 ;;
-        -h|--help)      usage; exit 0 ;;
-        *) echo "不明なオプション: $1" >&2; usage >&2; exit 2 ;;
-    esac
-done
-
 step() { printf '\n==> %s\n' "$*"; }
 fail() { printf '\nエラー: %s\n' "$*" >&2; exit 1; }
-gen_secret() { "$PYTHON" -c 'import secrets; print(secrets.token_urlsafe(32))'; }
 
-[ "$(id -u)" -eq 0 ] || fail "root で実行してください（sudo ./deploy/install.sh ...）"
-[ -n "$DB_NAME" ] || { usage >&2; fail "--db-name を指定してください"; }
-[[ "$DB_NAME" =~ ^[A-Za-z0-9_]+$ ]] || fail "--db-name に使えない文字があります"
-[[ "$DB_USER" =~ ^[A-Za-z0-9_]+$ ]] || fail "--db-user に使えない文字があります"
-[[ "$CLIENT_NAME" =~ ^[A-Za-z0-9_.-]+$ ]] || fail "--client に使えない文字があります"
-[[ "$PORT" =~ ^[0-9]+$ ]] || fail "--port は数字で指定してください"
-if [ -n "$DOMAIN" ]; then
-    [[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ ]] || fail "--domain に使えない文字があります"
-fi
-
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-[ -f "$SRC_DIR/api/app.py" ] && [ -f "$SRC_DIR/import_bra_project.py" ] \
-    || fail "リポジトリの中の deploy/install.sh を実行してください（$SRC_DIR に api/app.py がありません）"
-
-# -----------------------------------------------------------------------------
-step "事前の確認"
-command -v "$PYTHON" >/dev/null || fail "python3 がありません（apt install python3）"
-"$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
-    || fail "Python 3.9 以上が必要です"
-"$PYTHON" -m venv --help >/dev/null 2>&1 \
-    || fail "python3-venv がありません（apt install python3-venv）"
-command -v psql >/dev/null || fail "psql がありません"
-command -v systemctl >/dev/null || fail "systemd がありません"
-
-psql_admin() {
-    # DB 管理者（postgres）として実行する
-    if [ "$DB_HOST" = "localhost" ] || [ "$DB_HOST" = "127.0.0.1" ]; then
-        (cd / && sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -p "$DB_PORT" "$@")
-    else
-        fail "--db-host が localhost 以外のときは --skip-db-user を付け、アカウントは別途作成してください"
-    fi
+trusted_path() {
+    local path=$1 type=$2 owner group mode
+    [[ ! -L "$path" && ( ( "$type" == d && -d "$path" ) || ( "$type" == f && -f "$path" ) ) ]] \
+        || fail "安全でないファイル種別: $path"
+    read -r owner group mode < <(stat -c '%u %g %a' -- "$path")
+    [[ $owner == 0 && $group == 0 ]] && (( (8#$mode & 022) == 0 )) \
+        || fail "root:root 所有で、他ユーザーが書き込めないことが必要です: $path"
 }
 
-if [ "$CREATE_DB_USER" -eq 1 ]; then
-    psql_admin -d "$DB_NAME" -Atc "SELECT 1" >/dev/null \
-        || fail "DB $DB_NAME に postgres として接続できません"
-    preload=$(psql_admin -d "$DB_NAME" -Atc "SHOW shared_preload_libraries")
-    case ",${preload// /}," in
-        *,age,*) ;;
-        *) echo "注意: shared_preload_libraries に age がありません（現在: '$preload'）。"
-           echo "      取り込みでグラフに書き込めない場合は postgresql.conf に追加して再起動してください。" ;;
-    esac
-    psql_admin -d "$DB_NAME" -Atc "SELECT 1 FROM pg_namespace WHERE nspname = 'bradb_graph'" \
-        | grep -q 1 || fail "DB $DB_NAME に bradb_graph（AGE グラフ）がありません。BRA-DB の DDL を先に適用してください"
-fi
-echo "OK"
-
-# -----------------------------------------------------------------------------
-step "サービス用ユーザー $SERVICE_USER"
-if id "$SERVICE_USER" >/dev/null 2>&1; then
-    echo "既にあります"
-else
-    useradd --system --home-dir "$INSTALL_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
-    echo "作成しました"
-fi
-
-# -----------------------------------------------------------------------------
-step "コードを $INSTALL_DIR に配置"
-mkdir -p "$INSTALL_DIR/app"
-if [ "$(cd "$SRC_DIR" && pwd -P)" != "$(cd "$INSTALL_DIR/app" && pwd -P)" ]; then
-    # 必要なものだけをコピーする（.git やテスト用データは持ち込まない）
-    rm -rf "$INSTALL_DIR/app.new"
-    mkdir -p "$INSTALL_DIR/app.new"
-    cp -a "$SRC_DIR/api" "$SRC_DIR/import_bra_project.py" "$SRC_DIR/export_bra_nodes.py" \
-          "$SRC_DIR/requirements_venv.txt" "$SRC_DIR/DDL" "$SRC_DIR/deploy" \
-          "$INSTALL_DIR/app.new/"
-    find "$INSTALL_DIR/app.new" -name '__pycache__' -prune -exec rm -rf {} +
-    rm -rf "$INSTALL_DIR/app"
-    mv "$INSTALL_DIR/app.new" "$INSTALL_DIR/app"
-fi
-if git -C "$SRC_DIR" rev-parse --short HEAD >/dev/null 2>&1; then
-    git -C "$SRC_DIR" rev-parse --short HEAD > "$INSTALL_DIR/app/REVISION"
-fi
-chown -R root:root "$INSTALL_DIR/app"
-chmod -R go-w "$INSTALL_DIR/app"
-echo "OK"
-
-# -----------------------------------------------------------------------------
-step "Python の仮想環境と依存パッケージ"
-if [ ! -x "$INSTALL_DIR/venv/bin/python" ]; then
-    "$PYTHON" -m venv "$INSTALL_DIR/venv"
-fi
-"$INSTALL_DIR/venv/bin/python" -m pip install -q --upgrade pip
-# psycopg2 はビルド済みの psycopg2-binary を使う（コンパイラや libpq-dev が不要）
-"$INSTALL_DIR/venv/bin/python" -m pip install -q psycopg2-binary==2.9.13 \
-    -r "$INSTALL_DIR/app/api/requirements_api.txt" \
-    || fail "依存パッケージを入れられませんでした（PyPI に接続できるか確認してください）"
-"$INSTALL_DIR/venv/bin/python" -c "import fastapi, uvicorn, psycopg2" || fail "依存パッケージの読み込みに失敗しました"
-echo "OK"
-
-# -----------------------------------------------------------------------------
-step "設定ファイル $ENV_FILE"
-NEW_TOKEN=""
-if [ -f "$ENV_FILE" ]; then
-    echo "既にあるので、そのまま使います（DB パスワードとトークンは変わりません）"
-    # shellcheck disable=SC1090
-    DB_PASSWORD=$(. "$ENV_FILE"; printf '%s' "${BRA_DB_PASSWORD:-}")
-else
-    if [ "$CREATE_DB_USER" -eq 1 ]; then
-        DB_PASSWORD=$(gen_secret)
+check_dir() {
+    local path=$1 parent
+    [[ "$path" =~ ^(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)+$ ]] || fail "安全でないディレクトリ名: $path"
+    parent=${path%/*}
+    if [[ -n "$parent" ]]; then
+        check_dir "$parent"
     else
-        DB_PASSWORD=${BRA_DB_PASSWORD:-}
-        [ -n "$DB_PASSWORD" ] || fail "--skip-db-user のときは環境変数 BRA_DB_PASSWORD を渡してください"
+        trusted_path / d
     fi
-    NEW_TOKEN=$(gen_secret)
-    umask 077
-    cat > "$ENV_FILE" <<EOF
-# BRA-DB 登録 API の設定（deploy/install.sh が作成）
-BRA_DB_HOST=$DB_HOST
-BRA_DB_PORT=$DB_PORT
-BRA_DB_NAME=$DB_NAME
-BRA_DB_USER=$DB_USER
-BRA_DB_PASSWORD=$DB_PASSWORD
-BRA_DB_SSLMODE=
-# 呼び出し元ごとのトークン（name:token をカンマ区切り）
-BRA_API_TOKENS=$CLIENT_NAME:$NEW_TOKEN
-BRA_API_MAX_UPLOAD_MB=50
-BRA_API_IMPORT_WAIT_SEC=600
-EOF
-    chmod 600 "$ENV_FILE"
-    chown root:root "$ENV_FILE"
-    echo "作成しました"
-fi
+    trusted_path "$path" d
+}
 
-# -----------------------------------------------------------------------------
-if [ "$CREATE_DB_USER" -eq 1 ]; then
-    step "DB の書き込み用アカウント $DB_USER"
-    [ -n "$DB_PASSWORD" ] || fail "$ENV_FILE に BRA_DB_PASSWORD がありません"
-    sed "s/bra_api_writer/$DB_USER/g" "$INSTALL_DIR/app/deploy/grant_api_writer.sql" \
-        | psql_admin -d "$DB_NAME" -v pw="'$DB_PASSWORD'" -f - >/dev/null
-    echo "権限を設定しました"
-fi
+ensure_dir() {
+    local path=$1
+    check_dir "${path%/*}"
+    if [[ ! -e "$path" && ! -L "$path" ]]; then
+        mkdir -- "$path"
+    fi
+    check_dir "$path"
+}
 
-# -----------------------------------------------------------------------------
-step "systemd サービス $SERVICE_NAME"
-cat > "/etc/systemd/system/$SERVICE_NAME.service" <<EOF
-[Unit]
-Description=BRA-DB registration API
-After=network.target postgresql.service
+service_account() {
+    local account=$1 uid gid shell
+    if ! id "$account" >/dev/null 2>&1; then
+        useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin "$account"
+    fi
+    IFS=: read -r _ _ uid gid _ _ shell < <(getent passwd "$account")
+    [[ "$uid" -gt 0 && "$gid" -gt 0 && "$(id -G "$account")" == "$gid" ]] \
+        && [[ "$shell" == /usr/sbin/nologin || "$shell" == /sbin/nologin ]] \
+        || fail "専用の非特権アカウントではありません: $account"
+}
 
-[Service]
-Type=simple
-User=$SERVICE_USER
-Group=$SERVICE_USER
-WorkingDirectory=$INSTALL_DIR/app
-EnvironmentFile=$ENV_FILE
-# 取り込みは1件ずつ実行するため、ワーカーは1つにする
-ExecStart=$INSTALL_DIR/venv/bin/uvicorn api.app:app --host 127.0.0.1 --port $PORT --workers 1 --proxy-headers
-Restart=on-failure
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
+as_user() {
+    local account=$1
+    shift
+    env -i PATH="$PATH" LC_ALL=C.UTF-8 runuser -u "$account" -- \
+        env -i PATH="$PATH" HOME=/nonexistent LC_ALL=C.UTF-8 "$@" 9>&-
+}
 
-[Install]
-WantedBy=multi-user.target
-EOF
-systemctl daemon-reload
-systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
-systemctl restart "$SERVICE_NAME"
+psql_admin() {
+    as_user postgres setsid --wait psql -X -q -w -v ON_ERROR_STOP=1 \
+        -h /var/run/postgresql -U postgres -p "$DB_PORT" -d "$DB_NAME" "$@"
+}
 
-health=""
-for _ in $(seq 1 20); do
-    sleep 1
-    health=$(curl -fsS "http://127.0.0.1:$PORT/healthz" 2>/dev/null || true)
-    [ -n "$health" ] && break
-done
-if [ -z "$health" ]; then
-    journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
-    fail "API が起動しませんでした（上のログを確認してください）"
-fi
-echo "$health"
-case "$health" in
-    *'"db":"ok"'*) ;;
-    *) fail "API は起動しましたが DB に接続できません" ;;
-esac
+env_value() {
+    local key=$1 value=$2
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    printf '%s="%s"\n' "$key" "$value"
+}
 
-# -----------------------------------------------------------------------------
-PUBLIC_URL="http://127.0.0.1:$PORT（サーバー内のみ）"
-if [ -n "$DOMAIN" ]; then
-    step "nginx（$DOMAIN）"
-    command -v nginx >/dev/null || fail "nginx がありません（apt install nginx）"
-    site=/etc/nginx/sites-available/$SERVICE_NAME
-    cat > "$site" <<EOF
-# BRA-DB 登録 API（deploy/install.sh が作成）
+port_valid() {
+    [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
+}
+
+write_site() {
+    local mode=$1
+    {
+        printf '# BRA-DB API managed HTTPS site: %s\n' "$DOMAIN"
+        cat <<EOF
 server {
     listen 80;
     server_name $DOMAIN;
-
-    client_max_body_size 60m;
-    proxy_read_timeout 900s;
-
-    location / {
-        proxy_pass http://127.0.0.1:$PORT;
-        proxy_set_header Host \$host;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
+    location ^~ /.well-known/acme-challenge/ {
+        root $ACME_ROOT;
+        try_files \$uri =404;
     }
+EOF
+        if [[ "$mode" == tls ]]; then
+            printf '    location / { return 308 https://%s$request_uri; }\n' "$DOMAIN"
+        else
+            printf '    location / { return 404; }\n'
+        fi
+        printf '}\n'
+        if [[ "$mode" == tls ]]; then
+            sed -e "s/bra-api\\.example\\.org/$DOMAIN/g" \
+                -e "s/127\\.0\\.0\\.1:8080/127.0.0.1:$PORT/g" \
+                "$SRC_DIR/api_deploy/nginx-bra-db-api.conf"
+        fi
+    } > "$site_tmp"
+    mv -fT -- "$site_tmp" "$SITE"
 }
-EOF
-    ln -sf "$site" "/etc/nginx/sites-enabled/$SERVICE_NAME"
-    nginx -t
-    systemctl reload nginx
-    if command -v certbot >/dev/null && [ -n "$EMAIL" ]; then
-        certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$EMAIL" --redirect
-        PUBLIC_URL="https://$DOMAIN"
-    else
-        echo "注意: certbot がないか --email がないため、HTTPS はまだ設定していません。"
-        echo "      apt install certbot python3-certbot-nginx の後、--email を付けて再実行してください。"
-        PUBLIC_URL="http://$DOMAIN（HTTPS 未設定）"
+
+finish_install() {
+    local status=$?
+    trap - EXIT
+    if (( status != 0 )); then
+        if (( site_changed )); then
+            if [[ -f "$release/site.previous" ]]; then
+                cat "$release/site.previous" > "$site_tmp" && mv -fT -- "$site_tmp" "$SITE" \
+                    || printf 'エラー: nginx 設定を復元できませんでした\n' >&2
+            else
+                rm -f -- "$ENABLED_SITE" "$SITE"
+            fi
+            nginx -t && systemctl reload nginx \
+                || printf 'エラー: nginx の復元設定を再読み込みできませんでした\n' >&2
+        fi
+        if (( unit_changed )); then
+            if [[ -f "$release/unit.previous" ]]; then
+                install -m 644 "$release/unit.previous" "$unit_tmp" && mv -fT -- "$unit_tmp" "$UNIT" \
+                    && systemctl daemon-reload && systemctl restart "$SERVICE_NAME" \
+                    || printf 'エラー: 以前のサービスを復元できませんでした\n' >&2
+            else
+                systemctl disable --now "$SERVICE_NAME" || printf 'エラー: サービスを停止できませんでした\n' >&2
+                rm -f -- "$UNIT"
+                systemctl daemon-reload
+            fi
+        fi
     fi
-fi
+    rm -f -- "$env_tmp" "$site_tmp" "$unit_tmp"
+    if (( status != 0 && ! unit_changed )); then
+        rm -rf -- "$release"
+    fi
+    exit "$status"
+}
 
-# -----------------------------------------------------------------------------
-step "完了"
-cat <<EOF
-API の URL : $PUBLIC_URL
-設定ファイル: $ENV_FILE
-サービス    : systemctl status $SERVICE_NAME / journalctl -u $SERVICE_NAME
-EOF
-if [ -n "$NEW_TOKEN" ]; then
-    cat <<EOF
+main() {
+    while (( $# )); do
+        case "$1" in
+            --db-name|--db-user|--db-host|--db-port|--client|--port|--domain|--email|--install-dir)
+                (( $# >= 2 )) || fail "$1 には値が必要です" ;;
+        esac
+        case "$1" in
+            --db-name)      DB_NAME="$2"; shift 2 ;;
+            --db-user)      DB_USER="$2"; shift 2 ;;
+            --db-host)      DB_HOST="$2"; shift 2 ;;
+            --db-port)      DB_PORT="$2"; shift 2 ;;
+            --skip-db-user) CREATE_DB_USER=0; shift ;;
+            --client)       CLIENT_NAME="$2"; shift 2 ;;
+            --port)         PORT="$2"; shift 2 ;;
+            --domain)       DOMAIN="$2"; shift 2 ;;
+            --email)        EMAIL="$2"; shift 2 ;;
+            --install-dir)  INSTALL_DIR="$2"; shift 2 ;;
+            -h|--help)      usage; exit 0 ;;
+            *) fail "不明なオプション: $1" ;;
+        esac
+    done
 
-呼び出し元「$CLIENT_NAME」のトークン（この表示は一度きりです。安全な方法で依頼者に渡してください）:
-  $NEW_TOKEN
-EOF
-fi
-if [ -n "$DOMAIN" ]; then
-    echo
-    echo "外部から使うには、サーバーのパケットフィルターで 443 番（と certbot 用に 80 番）を開けてください。"
+    [[ $EUID == 0 ]] || fail "root で実行してください"
+    [[ "$DB_NAME" =~ ^[A-Za-z0-9_]{1,63}$ ]] || fail "--db-name が不正です"
+    [[ "$DB_USER" =~ ^[A-Za-z0-9_]{1,63}$ ]] || fail "--db-user が不正です"
+    [[ "$DB_HOST" =~ ^[A-Za-z0-9_.:-]+$ ]] || fail "--db-host が不正です"
+    [[ "$CLIENT_NAME" =~ ^[a-zA-Z0-9_.-]+$ ]] || fail "--client が不正です"
+    port_valid "$PORT" && port_valid "$DB_PORT" || fail "ポート番号は 1–65535 です"
+    [[ "$INSTALL_DIR" =~ ^(/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*){2,}$ ]] || fail "--install-dir が不正です"
+    local supplied_password=${BRA_DB_PASSWORD:-}
+    unset BRA_DB_PASSWORD
+
+    SRC_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+    cd /
+    check_dir "$SRC_DIR/api_deploy"
+    check_dir "$SRC_DIR/api_app"
+    check_dir /etc/systemd/system
+    for file in api_deploy/{install.sh,grant_api_writer.sql,bra-db-api.service,nginx-bra-db-api.conf} \
+        api_app/{__init__.py,bra-db-api.py,requirements_api.txt} import_bra_project.py; do
+        trusted_path "$SRC_DIR/$file" f
+    done
+    check_dir /run
+    [[ ! -e /run/bra-db-api-install.lock && ! -L /run/bra-db-api-install.lock ]] \
+        || trusted_path /run/bra-db-api-install.lock f
+    exec 9>>/run/bra-db-api-install.lock
+    flock -n 9 || fail "別のインストーラーが実行中です"
+
+    local new_env=1 db_sslmode=verify-full
+    if [[ -e "$ENV_FILE" || -L "$ENV_FILE" ]]; then
+        trusted_path "$ENV_FILE" f
+        [[ "$(stat -c %a -- "$ENV_FILE")" == 600 ]] || fail "$ENV_FILE の権限は 600 にしてください"
+        new_env=0
+        CREATE_DB_USER=0
+        step "既存の設定と DB アカウントを変更せずに更新"
+    fi
+    [[ ! -e "$UNIT" && ! -L "$UNIT" ]] || trusted_path "$UNIT" f
+    case "$DB_HOST" in
+        localhost|127.0.0.1|::1) db_sslmode="" ;;
+        *) (( ! CREATE_DB_USER )) || fail "リモート DB には --skip-db-user が必要です" ;;
+    esac
+    if [[ -n "$DOMAIN" ]]; then
+        local label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+        [[ "$DOMAIN" =~ ^$label(\.$label)+$ && ${#DOMAIN} -le 253 ]] || fail "--domain が不正です（小文字の DNS 名）"
+        [[ "$EMAIL" == ?*@?* && "$EMAIL" != -* && "$EMAIL" != *[[:space:]]* ]] || fail "--email を指定してください"
+        command -v nginx >/dev/null && command -v certbot >/dev/null || fail "nginx と certbot が必要です"
+        check_dir "${SITE%/*}"
+        check_dir "${ENABLED_SITE%/*}"
+        if [[ -e "$SITE" || -L "$SITE" || -e "$ENABLED_SITE" || -L "$ENABLED_SITE" ]]; then
+            trusted_path "$SITE" f
+            [[ -L "$ENABLED_SITE" && "$(readlink -- "$ENABLED_SITE")" == "$SITE" ]] \
+                && [[ "$(head -n 1 -- "$SITE")" == "# BRA-DB API managed HTTPS site: $DOMAIN" ]] \
+                || fail "既存の nginx サイトを上書きしません。doc/api.md の移行手順を参照してください"
+        fi
+        nginx -t
+    elif [[ -n "$EMAIL" ]]; then
+        fail "--email は --domain と一緒に指定してください"
+    elif [[ -e "$ENABLED_SITE" || -L "$ENABLED_SITE" ]]; then
+        fail "有効な nginx サイトがあります。更新には同じ --domain と --email が必要です"
+    fi
+
+    "$PYTHON" -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' \
+        || fail "Python 3.9 以上が必要です"
+    service_account "$SERVICE_USER"
+    service_account "$BUILD_USER"
+    [[ "$(id -u "$SERVICE_USER")" != "$(id -u "$BUILD_USER")" ]] || fail "サービスとビルドの UID が同一です"
+    ensure_dir "$INSTALL_DIR"
+
+    release=$(mktemp -d -- "$INSTALL_DIR/release.XXXXXXXX")
+    env_tmp="" site_tmp="" unit_tmp="" unit_changed=0 site_changed=0
+    trap finish_install EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    chmod 755 "$release"
+
+    step "コードと依存パッケージを新規リリースに配置"
+    install -d "$release/app/api_app"
+    install -m 644 "$SRC_DIR/api_app/"{__init__.py,bra-db-api.py,requirements_api.txt} "$release/app/api_app/"
+    install -m 644 "$SRC_DIR/import_bra_project.py" "$release/app/"
+    install -m 644 "$SRC_DIR/api_deploy/grant_api_writer.sql" "$release/"
+    install -d -o "$BUILD_USER" -m 755 "$release/venv"
+    as_user "$BUILD_USER" "$PYTHON" -I -m venv "$release/venv" </dev/null \
+        || fail "仮想環境を作れませんでした（python3-venv を確認してください）"
+    as_user "$BUILD_USER" "$release/venv/bin/python" -I -m pip --isolated install \
+        --no-input --no-cache-dir --only-binary=:all: psycopg2-binary==2.9.13 \
+        -r "$release/app/api_app/requirements_api.txt" </dev/null
+    chown -hR root:root "$release/venv"
+    chmod -R go-w,a-s "$release/venv"
+    (cd "$release/app" && as_user "$SERVICE_USER" "$release/venv/bin/python" -B -c \
+        'from uvicorn.importer import import_from_string; import_from_string("api_app.bra-db-api:app")' </dev/null)
+
+    if (( new_env )); then
+        step "設定ファイルを準備"
+        local db_password token
+        if (( CREATE_DB_USER )); then
+            db_password=$("$PYTHON" -I -c 'import secrets; print(secrets.token_urlsafe(32))')
+        else
+            db_password=$supplied_password
+            [[ -n "$db_password" && "$db_password" != *[[:cntrl:]]* ]] \
+                || fail "初回の --skip-db-user には制御文字を含まない BRA_DB_PASSWORD が必要です"
+        fi
+        token=$("$PYTHON" -I -c 'import secrets; print(secrets.token_urlsafe(32))')
+        env_tmp=$(mktemp /etc/.bra-db-api.env.XXXXXXXX)
+        {
+            env_value BRA_DB_HOST "$DB_HOST"
+            env_value BRA_DB_PORT "$DB_PORT"
+            env_value BRA_DB_NAME "$DB_NAME"
+            env_value BRA_DB_USER "$DB_USER"
+            env_value BRA_DB_PASSWORD "$db_password"
+            env_value BRA_DB_SSLMODE "$db_sslmode"
+            env_value BRA_API_TOKENS "$CLIENT_NAME:$token"
+            env_value BRA_API_MAX_UPLOAD_MB 50
+            env_value BRA_API_IMPORT_WAIT_SEC 600
+        } > "$env_tmp"
+        if (( CREATE_DB_USER )); then
+            step "専用 DB アカウント $DB_USER を新規作成"
+            printf '%s\n%s\n' "$db_password" "$db_password" \
+                | psql_admin --single-transaction -v "writer=$DB_USER" -f "$release/grant_api_writer.sql"
+        fi
+        ln -T -- "$env_tmp" "$ENV_FILE"
+    fi
+
+    step "systemd サービスを更新"
+    if [[ -f "$UNIT" ]]; then
+        install -m 600 "$UNIT" "$release/unit.previous"
+    fi
+    unit_tmp=$(mktemp /etc/systemd/system/.bra-db-api.XXXXXXXX)
+    sed -e "s|/opt/BRA-DB/.venv_bra_db|$release/venv|g" \
+        -e "s|^WorkingDirectory=/opt/BRA-DB$|WorkingDirectory=$release/app|" \
+        -e "s|--port 8080 |--port $PORT |" "$SRC_DIR/api_deploy/bra-db-api.service" > "$unit_tmp"
+    chmod 644 "$unit_tmp"
+    mv -fT -- "$unit_tmp" "$UNIT"
+    unit_changed=1
+    systemctl daemon-reload
+    systemctl restart "$SERVICE_NAME"
+    local healthy=0
+    for (( attempt=0; attempt<20; attempt++ )); do
+        if systemctl is-active --quiet "$SERVICE_NAME" \
+            && curl -q -fsS --noproxy '*' --max-time 2 "http://127.0.0.1:$PORT/healthz" \
+            | grep -q '"db":"ok"'; then
+            healthy=1
+            break
+        fi
+        sleep 1
+    done
+    (( healthy )) || fail "API または DB に接続できません。journalctl -u $SERVICE_NAME を確認してください"
+
+    local public_url="http://127.0.0.1:$PORT（サーバー内のみ）"
+    if [[ -n "$DOMAIN" ]]; then
+        step "nginx の HTTPS サイトを構成"
+        ensure_dir "$ACME_ROOT"
+        site_tmp=$(mktemp "${SITE%/*}/.bra-db-api.XXXXXXXX")
+        chmod 644 "$site_tmp"
+        if [[ -f "$SITE" ]]; then
+            install -m 600 "$SITE" "$release/site.previous"
+        fi
+        site_changed=1
+        if [[ ! -f "$SITE" ]]; then
+            write_site acme
+            ln -sT -- "$SITE" "$ENABLED_SITE"
+            nginx -t && systemctl reload nginx || fail "ACME 用サイトを有効にできませんでした"
+        fi
+        certbot certonly --webroot -w "$ACME_ROOT" --cert-name "$DOMAIN" -d "$DOMAIN" \
+            --keep-until-expiring --non-interactive --agree-tos -m "$EMAIL" \
+            --deploy-hook '/usr/bin/systemctl reload nginx'
+        write_site tls
+        nginx -t && systemctl reload nginx || fail "HTTPS サイトを有効にできませんでした"
+        public_url="https://$DOMAIN"
+    fi
+    systemctl enable "$SERVICE_NAME"
+    step "完了"
+    printf 'API の URL : %s\n設定ファイル: %s\n' "$public_url" "$ENV_FILE"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
 fi

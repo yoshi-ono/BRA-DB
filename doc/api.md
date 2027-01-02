@@ -82,30 +82,36 @@ curl -fsS https://bra-api.example.org/v1/imports \
 
 ### インストーラーを使う（おすすめ）
 
-BRA-DB が動いているサーバーで、次の3つのコマンドを実行します。root 権限が必要です。
+BRA-DB が動いている Ubuntu / Debian サーバーで実行します。作業ツリーから直接 `sudo` でスクリプトを実行せず、内容を確認したコミットを root 管理の新しいディレクトリに展開してください。次は、確認済みのコミットが `HEAD` の場合の例です。
 
 ```bash
-git clone https://github.com/miyamoto9265/BRA-DB.git bra-db-api-src
-cd bra-db-api-src
-sudo ./deploy/install.sh --db-name bra_db_v4_7
+set -o pipefail
+stage=$(sudo mktemp -d /opt/bra-db-api-src.XXXXXXXX)
+git archive HEAD api_app api_deploy import_bra_project.py |
+  sudo tar --no-same-owner --no-same-permissions -xf - -C "$stage" &&
+  sudo "$stage/api_deploy/install.sh" --db-name bra_db_v4_7
 ```
 
 インストーラーは次のことを行います。
 
-1. Python の仮想環境を `/opt/bra-db-api` に作り、必要なパッケージを入れます。
-2. 書き込み用の DB アカウント `bra_api_writer` を作り、BRA-DB のテーブルと AGE のグラフに書き込む権限を与えます。パスワードは自動で作ります。
-3. 設定ファイル `/etc/bra-db-api.env`（権限 600）を作り、呼び出し元 `braes` 用のトークンを発行します。
-4. systemd のサービス `bra-db-api` を登録して起動し、DB に繋がることを確かめます。API は `127.0.0.1:8080` で待ち受けます。
-5. 最後に、発行したトークンを一度だけ表示します。
+1. `/opt/bra-db-api` に新しいリリースを作り、専用の非特権アカウント `bradb-api-build` で wheel を取得・インストールします。既存の仮想環境は使いません。依存パッケージの取得元は信頼できるものを使用してください。推移的依存はハッシュ固定されていません。`--install-dir` を指定する場合は、root 所有で他ユーザーが書き込めない親ディレクトリが必要です。シンボリックリンクは使えません。
+2. 初回はローカルの PostgreSQL に専用ロール `bra_api_writer` を新規作成し、対象 DB の BRA-DB テーブル・シーケンスと AGE グラフへの書き込み権限を与えます。既存ロールは変更しません。既存の専用ロールを使う場合は `--skip-db-user` を指定し、初回だけ環境変数 `BRA_DB_PASSWORD` を安全に渡してください。パスワードをコマンド引数やシェル履歴に書かないでください。
+3. `/etc/bra-db-api.env` を root 所有・権限 `0600` で作成します。呼び出し元 `braes` 用のトークンはこのファイルの `BRA_API_TOKENS` にのみ保存されます。管理者が安全な方法で取り出して配布してください。共有ログや端末記録には出さないでください。
+4. 非特権アカウント `bradb-api` で systemd サービスを起動し、DB 接続を確認してから自動起動を有効にします。既定の待ち受けは `127.0.0.1:8080` です。
 
-外から HTTPS で使えるようにするには、nginx と certbot を入れたうえで `--domain` と `--email` を付けて実行します。インストーラーが nginx の設定と証明書の取得まで行います。そのあと、パケットフィルターで 443 番と 80 番を開けてください。
+別ホストの DB には `--skip-db-user` が必要です。新規設定の TLS モードは `verify-full` です。必要に応じて `/etc/bra-db-api.env` に `PGSSLROOTCERT=/path/to/ca.pem` を設定し、サービスユーザーが CA を読めるようにしてください。初回の接続確認に失敗した場合も作成済みの設定は残ります。CA や接続先を修正してから再実行してください。以前からある設定は自動変更しないため、リモート DB の場合は更新前に `BRA_DB_SSLMODE=verify-full` と CA を確認してください。
+
+外から HTTPS で使う場合は、対象ドメインの DNS をサーバーへ向け、証明書検証用に TCP 80 番を事前に開けてください。インストーラーは HTTP で ACME 検証だけを許可し、証明書取得後に HTTPS の API 転送と HTTP から HTTPS へのリダイレクトを有効にします。クライアントは最初から `https://` を指定してください。API の利用には TCP 443 番も必要です。
 
 ```bash
-sudo apt install nginx certbot python3-certbot-nginx
-sudo ./deploy/install.sh --db-name bra_db_v4_7 --domain bra-api.example.org --email admin@example.org
+sudo apt install nginx certbot
+sudo "$stage/api_deploy/install.sh" --db-name bra_db_v4_7 \
+  --domain bra-api.example.org --email admin@example.org
 ```
 
-更新するときは、`git pull` してから同じコマンドをもう一度実行します。DB のパスワードとトークンは変わりません。オプションの一覧は `./deploy/install.sh --help` で確認できます。
+更新では、確認済みの新しいコミットを別のステージに展開して同じオプションで実行します。既存の設定ファイルと DB ロールは変更せず、DB 接続先や認証情報は既存設定を使います。サービスの起動確認や HTTPS 化に失敗した場合は以前のサービス・nginx 設定の復元を試みます。リリースと設定の控えは配置先に残ります。不要なリリースは稼働中の unit が参照していないことを確認してから削除してください。
+
+以前のインストーラーや手動設定で作成した nginx サイトは自動で上書きしません。移行する場合は管理者が既存設定を退避して無効化し、ポート 80 で API を公開していないことを確認してから実行してください。既存の Let's Encrypt 証明書を再利用する場合は、nginx の移行後に Certbot の更新方式が webroot（`/var/lib/bra-db-api-acme`）になっていることを確認し、`certbot renew --dry-run` で検証してください。オプションの一覧は `./api_deploy/install.sh --help` で確認できます。
 
 前提として、PostgreSQL で AGE が読み込まれている必要があります（`shared_preload_libraries = 'age'`）。これはコマンドラインで取り込む場合と同じ条件です。グラフのラベルがまだ1つもない新しい DB では、最初の取り込みだけはグラフの所有者で行ってください。
 
@@ -113,11 +119,11 @@ sudo ./deploy/install.sh --db-name bra_db_v4_7 --domain bra-api.example.org --em
 
 インストーラーを使わない場合は、次の例を参考にしてください。
 
-- 依存パッケージ: [api/requirements_api.txt](../api/requirements_api.txt)
-- 書き込み用アカウント: [deploy/grant_api_writer.sql](../deploy/grant_api_writer.sql)
-- 設定ファイル: [api/.env.example](../api/.env.example)
-- systemd: [deploy/bra-db-api.service](../deploy/bra-db-api.service)
-- nginx: [deploy/nginx-bra-db-api.conf](../deploy/nginx-bra-db-api.conf)
+- 依存パッケージ: [api_app/requirements_api.txt](../api_app/requirements_api.txt)
+- 書き込み用アカウント: [api_deploy/grant_api_writer.sql](../api_deploy/grant_api_writer.sql)
+- 設定ファイル: [api_app/.env.example](../api_app/.env.example)
+- systemd: [api_deploy/bra-db-api.service](../api_deploy/bra-db-api.service)
+- nginx: [api_deploy/nginx-bra-db-api.conf](../api_deploy/nginx-bra-db-api.conf)
 
 ## テスト
 
