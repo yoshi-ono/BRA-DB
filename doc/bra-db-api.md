@@ -267,10 +267,15 @@ sudo systemd-analyze verify "$unit"
 sudo systemctl daemon-reload
 sudo systemctl restart bra-db-api
 sudo systemctl is-active bra-db-api
+```
+
+`active` と表示されても、API が待ち受けを始めるまで少し時間がかかります。数秒待ってから、次のコマンドで一度だけ確認します。
+
+```bash
 curl -fsS --noproxy '*' http://127.0.0.1:8080/healthz
 ```
 
-`active` と、応答に `"db":"ok"` が含まれることを確認します。失敗した場合は外部公開や自動起動に進まず、管理者が `sudo journalctl -u bra-db-api -n 30 --no-pager` で原因を確認してください。ログや設定ファイルを共有する場合は認証情報を含めないでください。
+応答に `"db":"ok"` が含まれることを確認します。失敗した場合は確認を繰り返さず、外部公開や自動起動にも進まないでください。管理者が `sudo journalctl -u bra-db-api -n 30 --no-pager` で原因を確認してください。ログや設定ファイルを共有する場合は認証情報を含めないでください。
 
 #### 5. HTTPS で公開する場合のみ nginx を設定する
 
